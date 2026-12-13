@@ -1,0 +1,19 @@
+{
+  "name": "ticket-bot",
+  "version": "1.1.0",
+  "description": "Ticket Bot — Security-hardened Discord Ticket System with Modal Select Menus, Seller Raffle Claiming, Blacklist, and HTML Transcripts",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "deploy": "node src/deploy-commands.js",
+    "test": "node --test tests/*.test.js",
+    "audit:check": "npm audit --audit-level=low"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "discord.js": "^14.25.0",
+    "dotenv": "^16.4.7"
+  }
+}

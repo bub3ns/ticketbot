@@ -1,0 +1,1546 @@
+'use strict';
+
+const {
+  AttachmentBuilder,
+  ChannelType,
+  EmbedBuilder,
+  MessageFlags,
+  PermissionFlagsBits,
+} = require('discord.js');
+const {
+  CATEGORY_MAP,
+  COLORS,
+  CURRENCY_MAP,
+  LIMITS,
+  METHOD_MAP,
+} = require('../../config/defaults');
+const {
+  buildSafeChannelName,
+  formatPln,
+  parseCurrencyAmount,
+  safeAllowedMentions,
+  sanitizeUserText,
+  sanitizeWebhookUsername,
+} = require('../security/sanitize');
+const {
+  canActAsClaimer,
+  canCloseTicket,
+  canEditTicket,
+  getEligibleLimitRoles,
+  getGuildLimitRoles,
+  isAdmin,
+  resolveSellerLimitGrosze,
+} = require('../security/permissions');
+const { calculateExchange } = require('./calculator');
+const { createEmojiResolver } = require('./emojiResolver');
+const {
+  buildLegitCheckInfoPayload,
+  buildTicketCompletedVouchPayload,
+  buildTicketSummaryComponents,
+  formatLegitCheckText,
+  isAutoVouchAllowed,
+  matchesLegitCheckPattern,
+} = require('./ui');
+const { generateTranscriptAttachment } = require('./transcript');
+
+class TicketService {
+  constructor({ client, db, logger, locks, raffleManager }) {
+    this.client = client;
+    this.db = db;
+    this.logger = logger;
+    this.locks = locks;
+    this.raffleManager = raffleManager;
+  }
+
+  /**
+   * Dobiera kategorię Discord dla nowo otwieranego ticketa:
+   * - Wymiana: 5 progów cenowych w PLN (0->20, 20->50, 50->100, 100->200, 200+)
+   * - Pomoc: kategoria otherCategoryId
+   */
+  resolveTargetCategoryId(guild, guildConfig, categoryType, amountPlnGrosze) {
+    let preferredId = null;
+
+    if (categoryType === 'exchange') {
+      const amountPln = typeof amountPlnGrosze === 'number' ? amountPlnGrosze / 100 : 0;
+      if (amountPln <= 20 && guildConfig.buyTier1CategoryId) {
+        preferredId = guildConfig.buyTier1CategoryId;
+      } else if (amountPln <= 50 && guildConfig.buyTier2CategoryId) {
+        preferredId = guildConfig.buyTier2CategoryId;
+      } else if (amountPln <= 100 && guildConfig.buyTier3CategoryId) {
+        preferredId = guildConfig.buyTier3CategoryId;
+      } else if (amountPln <= 200 && guildConfig.buyTier4CategoryId) {
+        preferredId = guildConfig.buyTier4CategoryId;
+      } else if (guildConfig.buyTier5CategoryId) {
+        preferredId = guildConfig.buyTier5CategoryId;
+      }
+    } else if (guildConfig.otherCategoryId) {
+      preferredId = guildConfig.otherCategoryId;
+    }
+
+    const candidateIds = [preferredId, guildConfig.defaultCategoryId].filter(Boolean);
+    for (const id of candidateIds) {
+      const ch = guild.channels.cache.get(id);
+      if (ch && ch.type === ChannelType.GuildCategory) {
+        return ch.id;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Wyznacza role wymieniających uprawnione do widzenia i pingu na kanale:
+   * - Dla wymian z kwotą (przeliczoną na grosze PLN):
+   *   dostęp mają WYŁĄCZNIE role limitowe z limitem >= kwoty!
+   *   Np. dla 21 PLN -> limit 20 NIE WIDZI kanału, widzą: limit 50, limit 100, limit 200, NO LIMIT.
+   *   Dla 20 PLN -> limit 20 WIDZI kanał.
+   * - Rola ogólna Sprzedawca nie dostaje dostępu na kanałach z kwotą, gdy istnieją role limitowe,
+   *   aby uniemożliwić obejście limitu przez sprzedawcę z niższą rolą.
+   */
+  /**
+   * Buduje nazwę kanału zgodnie z formatem:
+   * - Wymiana: <ZMetoda>-<NaMetoda>-<kwota>-<id> (np. blik-paypal-100pln-1, kod-blik-ltc-50eur-7)
+   * - Pomoc: pomoc-<id> (np. pomoc-8)
+   */
+  formatTicketChannelName({ categoryType, fromMethod, toMethod, amountOriginalCents, currencyCode, ticketNumber }) {
+    if (categoryType === 'exchange' && fromMethod && toMethod && typeof amountOriginalCents === 'number') {
+      const fromLabel = METHOD_MAP.get(fromMethod)?.label || fromMethod;
+      const toLabel = METHOD_MAP.get(toMethod)?.label || toMethod;
+      const wholeOrDecimal =
+        amountOriginalCents % 100 === 0
+          ? String(amountOriginalCents / 100)
+          : formatPln(amountOriginalCents).replace('.', '-');
+      const cur = (currencyCode || 'PLN').toLowerCase();
+      return buildSafeChannelName([fromLabel, toLabel, `${wholeOrDecimal}${cur}`, String(ticketNumber)]);
+    }
+    const category = CATEGORY_MAP.get(categoryType);
+    return buildSafeChannelName([category?.channelPrefix || 'ticket', String(ticketNumber)]);
+  }
+
+  resolveAccessRoleIds(guild, guildConfig, amountPlnGrosze) {
+    const isPriced = typeof amountPlnGrosze === 'number' && amountPlnGrosze > 0;
+    const { all, eligible, ineligible } = getEligibleLimitRoles(guild, amountPlnGrosze, guildConfig);
+
+    if (isPriced && all.length > 0) {
+      return {
+        useLimitRoles: true,
+        allowedRoleIds: eligible.map((item) => item.role.id),
+        deniedRoleIds: ineligible.map((item) => item.role.id),
+      };
+    }
+
+    const fallback = [];
+    if (guildConfig.sellerRoleId && guild.roles.cache.has(guildConfig.sellerRoleId)) {
+      fallback.push(guildConfig.sellerRoleId);
+    }
+    if (fallback.length === 0 && all.length > 0) {
+      for (const item of all) fallback.push(item.role.id);
+    }
+
+    return {
+      useLimitRoles: false,
+      allowedRoleIds: fallback,
+      deniedRoleIds: [],
+    };
+  }
+
+  buildChannelOverwrites(guild, creatorId, guildConfig, amountPlnGrosze) {
+    const overwrites = [
+      {
+        id: guild.roles.everyone.id,
+        deny: [PermissionFlagsBits.ViewChannel],
+      },
+      {
+        id: creatorId,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.EmbedLinks,
+        ],
+      },
+    ];
+
+    if (this.client.user?.id) {
+      overwrites.push({
+        id: this.client.user.id,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ManageChannels,
+          PermissionFlagsBits.ManageMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.EmbedLinks,
+        ],
+      });
+    }
+
+    const { allowedRoleIds } = this.resolveAccessRoleIds(guild, guildConfig, amountPlnGrosze);
+    const addedIds = new Set(overwrites.map((o) => o.id));
+
+    for (const roleId of allowedRoleIds) {
+      if (addedIds.has(roleId)) continue;
+      addedIds.add(roleId);
+      overwrites.push({
+        id: roleId,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.EmbedLinks,
+        ],
+      });
+    }
+
+    if (
+      guildConfig.adminRoleId &&
+      !addedIds.has(guildConfig.adminRoleId) &&
+      guild.roles.cache.has(guildConfig.adminRoleId)
+    ) {
+      overwrites.push({
+        id: guildConfig.adminRoleId,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ManageMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.EmbedLinks,
+        ],
+      });
+    }
+
+    return overwrites;
+  }
+
+  buildMentionHeader(guild, guildConfig, ticket) {
+    const { allowedRoleIds } = this.resolveAccessRoleIds(guild, guildConfig, ticket.amountGrosze);
+    const parts = allowedRoleIds.map((id) => `<@&${id}>`);
+    parts.push(`<@${ticket.creatorId}>`);
+    return {
+      mentionLine: parts.join(' '),
+      allowedRoleIds,
+    };
+  }
+
+  async syncChannelRolePermissions(channel, guildConfig, amountPlnGrosze, { muteSellers = false } = {}) {
+    const guild = channel.guild;
+    const { useLimitRoles, allowedRoleIds, deniedRoleIds } = this.resolveAccessRoleIds(
+      guild,
+      guildConfig,
+      amountPlnGrosze
+    );
+
+    for (const roleId of deniedRoleIds) {
+      await channel.permissionOverwrites.delete(roleId).catch(() => { });
+    }
+
+    if (
+      useLimitRoles &&
+      guildConfig.sellerRoleId &&
+      !allowedRoleIds.includes(guildConfig.sellerRoleId) &&
+      guildConfig.sellerRoleId !== guildConfig.adminRoleId
+    ) {
+      await channel.permissionOverwrites.delete(guildConfig.sellerRoleId).catch(() => { });
+    }
+
+    for (const roleId of allowedRoleIds) {
+      await channel.permissionOverwrites
+        .edit(roleId, {
+          ViewChannel: true,
+          SendMessages: !muteSellers,
+          ReadMessageHistory: true,
+          AttachFiles: !muteSellers,
+          EmbedLinks: !muteSellers,
+        })
+        .catch(() => { });
+    }
+  }
+
+  /**
+   * Po wygraniu losowania odcina widoczność kanału wszystkim pozostałym realizatorom
+   * (wszystkim rolom limitowym + roli Realizator).
+   * Dostęp zachowują wyłącznie: zwycięzca losowania (member overwrite), klient (member overwrite),
+   * bot oraz Administracja (Administrator / adminRoleId).
+   */
+  async hideChannelFromOtherSellers(channel, guildConfig) {
+    const guild = channel.guild;
+    const rolesToHide = new Set();
+
+    for (const item of getGuildLimitRoles(guild, guildConfig)) {
+      rolesToHide.add(item.role.id);
+    }
+    if (guildConfig.sellerRoleId && guild.roles.cache.has(guildConfig.sellerRoleId)) {
+      rolesToHide.add(guildConfig.sellerRoleId);
+    }
+
+    // Nigdy nie ukrywaj kanału przed rolą admina ani @everyone (który już ma deny)
+    if (guildConfig.adminRoleId) {
+      rolesToHide.delete(guildConfig.adminRoleId);
+    }
+    rolesToHide.delete(guild.roles.everyone.id);
+
+    for (const roleId of rolesToHide) {
+      await channel.permissionOverwrites
+        .edit(roleId, {
+          ViewChannel: false,
+          SendMessages: false,
+        })
+        .catch(() => { });
+    }
+  }
+
+  async createTicketFromModal(interaction, categoryId) {
+    const guild = interaction.guild;
+    const user = interaction.user;
+    const category = CATEGORY_MAP.get(categoryId);
+
+    if (!guild || !category) {
+      return { ok: false, error: 'Nieprawidłowa kategoria ticketa.' };
+    }
+
+    const bl = this.db.getBlacklistEntry(guild.id, user.id);
+    if (bl) {
+      return {
+        ok: false,
+        error: `Nie możesz otwierać ticketów (jesteś na czarnej liście).\n**Powód:** ${sanitizeUserText(bl.reason || 'Brak powodu', 200)}`,
+      };
+    }
+
+    const botMember = guild.members.me || (await guild.members.fetchMe().catch(() => null));
+    if (
+      !botMember?.permissions.has(PermissionFlagsBits.ManageChannels) ||
+      !botMember?.permissions.has(PermissionFlagsBits.ManageRoles)
+    ) {
+      return {
+        ok: false,
+        error:
+          'Bot nie posiada wymaganych uprawnień (**Zarządzanie kanałami** oraz **Zarządzanie rolami**), aby ustawić prywatny kanał ticketa.',
+      };
+    }
+
+    let fromMethod = null;
+    let toMethod = null;
+    let currencyCode = 'PLN';
+    let amountOriginalCents = null;
+    let amountPlnGrosze = null;
+    let subject = null;
+    let details = null;
+
+    if (category.hasExchangeForm) {
+      const rawAmount = interaction.fields.getTextInputValue('amount');
+      fromMethod = interaction.fields.getStringSelectValues('from_method')?.[0];
+      toMethod = interaction.fields.getStringSelectValues('to_method')?.[0];
+      currencyCode = interaction.fields.getStringSelectValues('currency')?.[0] || 'PLN';
+
+      const parsed = parseCurrencyAmount(rawAmount);
+      if (!parsed.ok) {
+        return { ok: false, error: parsed.error };
+      }
+
+      const calc = calculateExchange(parsed.cents, fromMethod, toMethod, currencyCode);
+      if (!calc.ok) {
+        return { ok: false, error: calc.error };
+      }
+
+      amountOriginalCents = calc.amountCents;
+      amountPlnGrosze = calc.amountPlnGrosze;
+    } else {
+      subject = sanitizeUserText(interaction.fields.getTextInputValue('subject'), 100);
+      details = sanitizeUserText(interaction.fields.getTextInputValue('details'), 1000);
+      if (subject.length < 3 || details.length < 5) {
+        return { ok: false, error: 'Wypełnij poprawnie temat oraz opis sprawy.' };
+      }
+    }
+
+    const lockKey = `create:${guild.id}:${user.id}`;
+    const locked = await this.locks.runExclusive(lockKey, async () => {
+      const guildConfig = this.db.getOrCreateGuildConfig(guild.id);
+      const maxOpen = Math.max(1, Number(guildConfig.maxOpenTickets) || LIMITS.DEFAULT_MAX_OPEN_TICKETS_PER_USER);
+      const currentOpen = this.db.countOpenTicketsByCreator(guild.id, user.id);
+
+      if (currentOpen >= maxOpen) {
+        return {
+          ok: false,
+          error: `Masz już maksymalną liczbę otwartych ticketów (**${currentOpen}/${maxOpen}**). Zamknij poprzedni ticket, aby otworzyć nowy.`,
+        };
+      }
+
+      const ticketNumber = this.db.nextTicketNumber(guild.id);
+      const channelName = this.formatTicketChannelName({
+        categoryType: category.id,
+        fromMethod,
+        toMethod,
+        amountOriginalCents,
+        currencyCode,
+        ticketNumber,
+      });
+
+      const parentId = this.resolveTargetCategoryId(guild, guildConfig, category.id, amountPlnGrosze);
+      const permissionOverwrites = this.buildChannelOverwrites(guild, user.id, guildConfig, amountPlnGrosze);
+
+      const channel = await guild.channels.create({
+        name: channelName,
+        type: ChannelType.GuildText,
+        parent: parentId || undefined,
+        topic: `Ticket #${ticketNumber} | ${category.title} | Twórca: ${user.id}`,
+        permissionOverwrites,
+        reason: `Utworzono ticket #${ticketNumber} przez ${user.tag} (${user.id})`,
+      });
+
+      let ticket;
+      try {
+        ticket = this.db.createTicket({
+          guildId: guild.id,
+          ticketNumber,
+          channelId: channel.id,
+          creatorId: user.id,
+          categoryType: category.id,
+          fromMethod,
+          toMethod,
+          currencyCode,
+          amountOriginalCents,
+          amountGrosze: amountPlnGrosze,
+          subject,
+          details,
+        });
+
+        const { mentionLine, allowedRoleIds } = this.buildMentionHeader(guild, guildConfig, ticket);
+        const components = buildTicketSummaryComponents(ticket, { mentionLine, guild });
+
+        const mainMsg = await channel.send({
+          components,
+          flags: MessageFlags.IsComponentsV2,
+          allowedMentions: safeAllowedMentions({
+            users: [user.id],
+            roles: allowedRoleIds,
+          }),
+        });
+
+        this.db.updateTicketMessages(guild.id, ticket.id, mainMsg.id, null);
+        this.db.logAudit(guild.id, ticket.id, user.id, 'TICKET_CREATED', {
+          categoryType: category.id,
+          fromMethod,
+          toMethod,
+          currencyCode,
+          amountOriginalCents,
+          amountPlnGrosze,
+        });
+
+        return { ok: true, ticket, channel };
+      } catch (err) {
+        await channel.delete('Rollback po błędzie tworzenia ticketa').catch(() => { });
+        if (ticket) {
+          this.db.closeTicket(guild.id, ticket.id, this.client.user?.id || 'system', 'Rollback błędu tworzenia');
+        }
+        throw err;
+      }
+    });
+
+    if (!locked.acquired) {
+      return { ok: false, error: 'Twój ticket jest właśnie tworzony — poczekaj chwilę.' };
+    }
+
+    return locked.result;
+  }
+
+  async refreshTicketMainMessage(channel, ticket) {
+    if (!ticket?.mainMessageId || !channel) return;
+    try {
+      const guildConfig = this.db.getOrCreateGuildConfig(ticket.guildId);
+      const { mentionLine } = this.buildMentionHeader(channel.guild, guildConfig, ticket);
+      const msg = await channel.messages.fetch(ticket.mainMessageId);
+      await msg.edit({
+        components: buildTicketSummaryComponents(ticket, { mentionLine, guild: channel.guild }),
+        flags: MessageFlags.IsComponentsV2,
+        allowedMentions: safeAllowedMentions(),
+      });
+    } catch (err) {
+      this.logger.warn(`Nie udało się odświeżyć wiadomości ticketa #${ticket.ticketNumber}:`, err.message);
+    }
+  }
+
+  async handleClaimWinner({ channel, guildId, ticketId, winnerId }) {
+    const ticket = this.db.getTicketById(guildId, ticketId);
+    if (!ticket) return;
+
+    const guildConfig = this.db.getOrCreateGuildConfig(guildId);
+    await this.refreshTicketMainMessage(channel, ticket);
+
+    // 1. Najpierw nadaj jawnemu zwycięzcy losowania dostęp (member overwrite ma wyższy priorytet niż role deny)
+    await channel.permissionOverwrites
+      .edit(winnerId, {
+        ViewChannel: true,
+        SendMessages: true,
+        ReadMessageHistory: true,
+        AttachFiles: true,
+        EmbedLinks: true,
+      })
+      .catch(() => { });
+
+    // 2. Odetnij widoczność kanału wszystkim pozostałym realizatorom (zostaje tylko zwycięzca, klient i admin)
+    await this.hideChannelFromOtherSellers(channel, guildConfig);
+
+    const em = createEmojiResolver(channel.guild);
+    const embed = new EmbedBuilder()
+      .setColor(COLORS.SUCCESS_GREEN)
+      .setDescription(`${em.uiText('success')} Ticket został przejęty przez <@${winnerId}>. Możesz teraz bezpiecznie przejść do wymiany.`);
+
+    await channel
+      .send({
+        content: `<@${ticket.creatorId}> <@${winnerId}>`,
+        embeds: [embed],
+        allowedMentions: safeAllowedMentions({ users: [ticket.creatorId, winnerId] }),
+      })
+      .catch(() => { });
+  }
+
+  async handleUnclaim(interaction, ticket, guildConfig) {
+    if (!ticket.claimedBy) {
+      return { ok: false, error: 'Ten ticket nie jest obecnie przez nikogo przejęty.' };
+    }
+
+    if (!canActAsClaimer(interaction.member, ticket, guildConfig)) {
+      return { ok: false, error: 'Tylko wymieniający, który przejął ten ticket, lub Administrator może go odprzejmować.' };
+    }
+
+    const lock = await this.locks.runExclusive(`ticket:${ticket.id}`, async () => {
+      const prevClaimer = ticket.claimedBy;
+      const ok = this.db.unclaimTicket(ticket.guildId, ticket.id);
+      if (!ok) {
+        return { ok: false, error: 'Nie udało się odprzejmować ticketa (status uległ zmianie).' };
+      }
+
+      this.db.logAudit(ticket.guildId, ticket.id, interaction.user.id, 'TICKET_UNCLAIMED', {
+        previousClaimer: prevClaimer,
+      });
+
+      const updated = this.db.getTicketById(ticket.guildId, ticket.id);
+      await this.refreshTicketMainMessage(interaction.channel, updated);
+
+      // 1. Przywróć widoczność uprawnionym rolom limitowym (wg kwoty ticketa)
+      await this.syncChannelRolePermissions(interaction.channel, guildConfig, ticket.amountGrosze, {
+        muteSellers: false,
+      });
+
+      // 2. Usuń indywidualny dostęp poprzedniego realizatora (wraca do dostępu wynikającego ze swojej roli)
+      if (prevClaimer && prevClaimer !== ticket.creatorId) {
+        await interaction.channel.permissionOverwrites.delete(prevClaimer).catch(() => { });
+      }
+
+      const em = createEmojiResolver(interaction.guild);
+      const embed = new EmbedBuilder()
+        .setColor(COLORS.WARN_YELLOW)
+        .setDescription(`${em.uiText('hammer')} Ticket został odprzejęty przez <@${interaction.user.id}> i jest ponownie dostępny dla wymieniających.`);
+
+      await interaction.channel.send({
+        embeds: [embed],
+        allowedMentions: safeAllowedMentions(),
+      });
+
+      return { ok: true };
+    });
+
+    if (!lock.acquired) {
+      return { ok: false, error: 'Na tym tickecie wykonywana jest właśnie inna operacja.' };
+    }
+    return lock.result;
+  }
+
+  async handleEditSettings(interaction, ticket, guildConfig) {
+    if (ticket.status === 'CLOSED' || ticket.status === 'COMPLETED') {
+      return { ok: false, error: 'Nie można edytować zakończonego lub zamkniętego ticketa.' };
+    }
+
+    if (!canEditTicket(interaction.member, ticket, guildConfig)) {
+      return { ok: false, error: 'Nie masz uprawnień do zmiany ustawień tego ticketa.' };
+    }
+
+    const rawAmount = interaction.fields.getTextInputValue('amount');
+    const fromMethod = interaction.fields.getStringSelectValues('from_method')?.[0];
+    const toMethod = interaction.fields.getStringSelectValues('to_method')?.[0];
+    const currencyCode = interaction.fields.getStringSelectValues('currency')?.[0] || 'PLN';
+
+    const parsed = parseCurrencyAmount(rawAmount);
+    if (!parsed.ok) {
+      return { ok: false, error: parsed.error };
+    }
+
+    const calc = calculateExchange(parsed.cents, fromMethod, toMethod, currencyCode);
+    if (!calc.ok) {
+      return { ok: false, error: calc.error };
+    }
+
+    const lock = await this.locks.runExclusive(`ticket:${ticket.id}`, async () => {
+      const updatedOk = this.db.updateTicketTransaction(ticket.guildId, ticket.id, {
+        fromMethod,
+        toMethod,
+        currencyCode: calc.currency.code,
+        amountOriginalCents: calc.amountCents,
+        amountGrosze: calc.amountPlnGrosze,
+      });
+      if (!updatedOk) {
+        return { ok: false, error: 'Nie udało się zaktualizować ustawień ticketa.' };
+      }
+
+      this.db.logAudit(ticket.guildId, ticket.id, interaction.user.id, 'TICKET_EDITED', {
+        fromMethod,
+        toMethod,
+        currencyCode: calc.currency.code,
+        amountOriginalCents: calc.amountCents,
+        amountPlnGrosze: calc.amountPlnGrosze,
+      });
+
+      // Ochrona przed obejściem limitu po podniesieniu kwoty!
+      let autoUnclaimedFrom = null;
+      if (ticket.claimedBy) {
+        const claimerMember = await interaction.guild.members.fetch(ticket.claimedBy).catch(() => null);
+        if (claimerMember) {
+          const claimerLimit = resolveSellerLimitGrosze(claimerMember, guildConfig, this.db);
+          if (typeof claimerLimit === 'number' && calc.amountPlnGrosze > claimerLimit) {
+            if (this.db.unclaimTicket(ticket.guildId, ticket.id)) {
+              autoUnclaimedFrom = ticket.claimedBy;
+              this.db.logAudit(ticket.guildId, ticket.id, 'system', 'AUTO_UNCLAIM_LIMIT_EXCEEDED', {
+                previousClaimer: ticket.claimedBy,
+                limitGrosze: claimerLimit,
+                newAmountPlnGrosze: calc.amountPlnGrosze,
+              });
+              if (ticket.claimedBy !== ticket.creatorId) {
+                await interaction.channel.permissionOverwrites.delete(ticket.claimedBy).catch(() => { });
+              }
+            }
+          }
+        }
+      }
+
+      const updated = this.db.getTicketById(ticket.guildId, ticket.id);
+      await this.refreshTicketMainMessage(interaction.channel, updated);
+
+      // Zaktualizuj dostęp ról limitowych dla nowej kwoty (np. 20 -> 21 PLN zabiera dostęp limit 20!)
+      await this.syncChannelRolePermissions(interaction.channel, guildConfig, calc.amountPlnGrosze, {
+        muteSellers: Boolean(guildConfig.lockOnClaim && updated.claimedBy),
+      });
+
+      // Przenieś kanał do odpowiedniej kategorii cenowej
+      const targetParentId = this.resolveTargetCategoryId(
+        interaction.guild,
+        guildConfig,
+        updated.categoryType,
+        calc.amountPlnGrosze
+      );
+      if (targetParentId && interaction.channel.parentId !== targetParentId) {
+        await interaction.channel
+          .setParent(targetParentId, { lockPermissions: false, reason: 'Zmiana progu cenowego wymiany' })
+          .catch(() => { });
+      }
+
+      const newName = this.formatTicketChannelName({
+        categoryType: updated.categoryType,
+        fromMethod: updated.fromMethod,
+        toMethod: updated.toMethod,
+        amountOriginalCents: calc.amountCents,
+        currencyCode: calc.currency.code,
+        ticketNumber: updated.ticketNumber,
+      });
+      if (interaction.channel.name !== newName) {
+        await interaction.channel.setName(newName, 'Zmiana ustawień wymiany').catch(() => { });
+      }
+
+      const em = createEmojiResolver(interaction.guild);
+      const descLines = [
+        `${em.uiText('developer')} <@${interaction.user.id}> zaktualizował wymianę: **${calc.from.label} ${em.uiText('arrow')} ${calc.to.label}**, **${calc.amountFormatted} ${calc.currency.code}** (do otrzymania: **${calc.netFormatted} ${calc.currency.code}**).`,
+      ];
+      if (autoUnclaimedFrom) {
+        descLines.push(
+          `${em.uiText('info')} Nowa kwota przekracza limit wymieniającego <@${autoUnclaimedFrom}> — ticket został automatycznie odprzejęty.`
+        );
+      }
+
+      const embed = new EmbedBuilder()
+        .setColor(autoUnclaimedFrom ? COLORS.WARN_YELLOW : COLORS.BRAND_PURPLE)
+        .setDescription(descLines.join('\n'));
+
+      await interaction.channel.send({
+        embeds: [embed],
+        allowedMentions: safeAllowedMentions(),
+      });
+
+      return { ok: true };
+    });
+
+    if (!lock.acquired) {
+      return { ok: false, error: 'Na tym tickecie wykonywana jest właśnie inna operacja.' };
+    }
+    return lock.result;
+  }
+
+  async handleCompleteTransaction(interaction, ticket, guildConfig) {
+    if (ticket.status === 'CLOSED') {
+      return { ok: false, error: 'Ten ticket jest już zamknięty.' };
+    }
+    if (ticket.status === 'COMPLETED') {
+      return { ok: false, error: 'Ta transakcja została już oznaczona jako zrealizowana.' };
+    }
+    if (!ticket.claimedBy || ticket.status !== 'CLAIMED') {
+      return {
+        ok: false,
+        error: 'Nie można oznaczyć wymiany jako zrealizowanej, dopóki żaden **Realizator** nie przejmie tego ticketa!',
+      };
+    }
+    if (!canActAsClaimer(interaction.member, ticket, guildConfig)) {
+      return {
+        ok: false,
+        error: 'Tylko Realizator, który przejął ten ticket, lub Administrator może oznaczyć go jako zrealizowany.',
+      };
+    }
+
+    const lock = await this.locks.runExclusive(`ticket:${ticket.id}`, async () => {
+      this.raffleManager.cancelRaffle(ticket.id);
+
+      const ok = this.db.completeTicket(ticket.guildId, ticket.id, interaction.user.id);
+      if (!ok) {
+        return { ok: false, error: 'Nie udało się zakończyć transakcji.' };
+      }
+
+      this.db.logAudit(ticket.guildId, ticket.id, interaction.user.id, 'TICKET_COMPLETED', {
+        amountPlnGrosze: ticket.amountGrosze,
+      });
+
+      const updated = this.db.getTicketById(ticket.guildId, ticket.id);
+      await this.refreshTicketMainMessage(interaction.channel, updated);
+
+      const fromLabel = ticket.fromMethod ? METHOD_MAP.get(ticket.fromMethod)?.label || ticket.fromMethod : '—';
+      const toLabel = ticket.toMethod ? METHOD_MAP.get(ticket.toMethod)?.label || ticket.toMethod : '—';
+      const cur = CURRENCY_MAP.get(ticket.currencyCode || 'PLN')?.code || 'PLN';
+      const amountLabel = ticket.amountOriginalCents
+        ? `${formatPln(ticket.amountOriginalCents)} ${cur}`
+        : '—';
+
+      const realizatorId = ticket.claimedBy || interaction.user.id;
+      const vouchPayload = buildTicketCompletedVouchPayload(
+        updated,
+        realizatorId,
+        guildConfig,
+        interaction.guild,
+        { vouchSent: updated.vouchSent }
+      );
+
+      await interaction.channel.send({
+        ...vouchPayload,
+        allowedMentions: safeAllowedMentions({ users: [ticket.creatorId, realizatorId] }),
+      });
+
+      // Odblokuj klientowi pisanie na #legit-check na czas wystawienia opinii (jeśli kanał jest read-only dla @everyone)
+      await this.grantLegitCheckWriteAccess(interaction.guild, guildConfig, ticket.creatorId);
+
+      await this.sendLogNotification(interaction.guild, guildConfig, {
+        title: `✅ Zakończono wymianę — Ticket #${ticket.ticketNumber}`,
+        color: COLORS.SUCCESS_GREEN,
+        fields: [
+          { name: 'Klient', value: `<@${ticket.creatorId}> (\`${ticket.creatorId}\`)`, inline: true },
+          { name: 'Realizator', value: `<@${realizatorId}>`, inline: true },
+          { name: 'Kwota', value: `\`${amountLabel}\``, inline: true },
+          { name: 'Para', value: `\`${fromLabel} → ${toLabel}\``, inline: false },
+        ],
+      });
+
+      return { ok: true };
+    });
+
+    if (!lock.acquired) {
+      return { ok: false, error: 'Na tym tickecie wykonywana jest właśnie inna operacja.' };
+    }
+    return lock.result;
+  }
+
+  /**
+   * Wysyła automatyczny Legit Check na kanał #legit-check poprzez bezpieczny webhook jako autor ticketa:
+   * `+rep <@realizator> wymiana <ilosc> <waluta> <metoda> na <metoda2>`
+   * - Wyłącznie autor ticketa może kliknąć (brak możliwości podszywania się przez inne osoby).
+   * - Jednorazowo per ticket (atomowa flaga vouch_sent w SQLite + mutex).
+   * - Ponownie używa jednego zarządzanego webhooka bota, aby nigdy nie wyczerpać limitu 15 webhooków kanału!
+   */
+  async handleAutoVouch(interaction, ticket, guildConfig) {
+    if (interaction.user.id !== ticket.creatorId) {
+      return {
+        ok: false,
+        error: 'Tylko autor ticketa (klient) może wystawić automatyczny Legit Check w swoim imieniu.',
+      };
+    }
+
+    if (ticket.status !== 'COMPLETED' && !ticket.completedAt) {
+      return {
+        ok: false,
+        error: 'Wymiana musi najpierw zostać oznaczona jako zrealizowana.',
+      };
+    }
+
+    if (ticket.vouchSent) {
+      return {
+        ok: false,
+        error: 'Legit Check dla tego ticketa został już wystawiony.',
+      };
+    }
+
+    // Wymiany powyżej 20.00 PLN wymagają ręcznego wystawienia na #legit-check (brak auto-webhooka)
+    if (!isAutoVouchAllowed(ticket)) {
+      const legitMention = guildConfig.legitCheckChannelId
+        ? `<#${guildConfig.legitCheckChannelId}>`
+        : '`#legit-check`';
+      return {
+        ok: false,
+        error: `Wymiany powyżej **${LIMITS.MAX_AUTO_VOUCH_PLN}.00 PLN** nie mogą być wystawiane automatycznie. Skopiuj wzór i wklej go ręcznie na kanale ${legitMention} — ticket zamknie się automatycznie!`,
+      };
+    }
+
+    if (!guildConfig.legitCheckChannelId) {
+      return {
+        ok: false,
+        error: 'Kanał `#legit-check` nie jest skonfigurowany. Administrator powinien uruchomić `/setup all` lub `/setup configure`.',
+      };
+    }
+
+    const guild = interaction.guild;
+    const legitChannel =
+      guild.channels.cache.get(guildConfig.legitCheckChannelId) ||
+      (await guild.channels.fetch(guildConfig.legitCheckChannelId).catch(() => null));
+
+    if (!legitChannel || !legitChannel.isTextBased()) {
+      return { ok: false, error: 'Skonfigurowany kanał `#legit-check` nie istnieje lub jest niedostępny.' };
+    }
+
+    const botMember = guild.members.me || (await guild.members.fetchMe().catch(() => null));
+    if (!botMember?.permissionsIn(legitChannel).has(PermissionFlagsBits.ManageWebhooks)) {
+      return {
+        ok: false,
+        error:
+          'Bot nie posiada uprawnienia **Zarządzanie webhookami (`Manage Webhooks`)** na kanale `#legit-check`. Nadaj je roli `Ticket Bot`.',
+      };
+    }
+
+    const lock = await this.locks.runExclusive(`vouch:${ticket.id}`, async () => {
+      const fresh = this.db.getTicketById(ticket.guildId, ticket.id);
+      if (!fresh || fresh.vouchSent) {
+        return { ok: false, error: 'Legit Check dla tego ticketa został już wystawiony.' };
+      }
+
+      const realizatorId = fresh.claimedBy || fresh.completedBy;
+      if (!realizatorId) {
+        return { ok: false, error: 'Brak przypisanego realizatora do wystawienia opinii.' };
+      }
+
+      // Znajdź istniejący webhook należący do tego bota lub utwórz jeden wielokrotnego użytku
+      const webhooks = await legitChannel.fetchWebhooks();
+      let webhook = webhooks.find((wh) => wh.owner?.id === this.client.user.id);
+      if (!webhook) {
+        webhook = await legitChannel.createWebhook({
+          name: 'Ticket Bot Legit Check',
+          reason: 'Automatyczne wystawianie Legit Check — Ticket Bot',
+        });
+      }
+
+      const displayName = sanitizeWebhookUsername(
+        interaction.member?.displayName || interaction.user.globalName || interaction.user.username
+      );
+      const avatarURL = interaction.user.displayAvatarURL({ extension: 'png', size: 256 });
+      const content = formatLegitCheckText(fresh, realizatorId);
+
+      // Atomowo oznacz jako wystawiony PRZED wysyłką tylko jeśli wysyłka się uda -> najpierw wysyłamy pod lockiem, potem oznaczamy
+      const sentMsg = await webhook.send({
+        content,
+        username: displayName,
+        avatarURL,
+        allowedMentions: safeAllowedMentions({ users: [realizatorId] }),
+      });
+
+      this.db.markVouchSent(ticket.guildId, ticket.id);
+      this.db.logAudit(ticket.guildId, ticket.id, interaction.user.id, 'VOUCH_SENT', {
+        realizatorId,
+        channelId: legitChannel.id,
+        messageId: sentMsg.id,
+      });
+
+      // Zaktualizuj przyciski pod wiadomością w tickecie (wyłącz "Wystaw automatycznie")
+      const updated = this.db.getTicketById(ticket.guildId, ticket.id);
+      const updatedPayload = buildTicketCompletedVouchPayload(
+        updated,
+        realizatorId,
+        guildConfig,
+        guild,
+        { vouchSent: true, includeFiles: false }
+      );
+      await interaction.message
+        ?.edit({
+          components: updatedPayload.components,
+          flags: MessageFlags.IsComponentsV2,
+          allowedMentions: safeAllowedMentions(),
+        })
+        .catch(() => { });
+
+      const jumpUrl = `https://discord.com/channels/${guild.id}/${legitChannel.id}/${sentMsg.id}`;
+
+      // Odśwież przypiętą wiadomość informacyjną na samym dole #legit-check
+      await this.refreshLegitCheckStickyMessage(legitChannel, guildConfig);
+
+      // Automatycznie zamknij kanał ticketa po wystawieniu Legit Checka (nawet dla klienta bez rangi Realizator)
+      await this.autoCloseTicketAfterVouch(
+        guild,
+        updated,
+        guildConfig,
+        interaction.user,
+        'Automatyczny Legit Check wystawiony przez klienta'
+      );
+
+      return { ok: true, jumpUrl, channelId: legitChannel.id };
+    });
+
+    if (!lock.acquired) {
+      return { ok: false, error: 'Twój Legit Check jest właśnie wysyłany — poczekaj sekundę.' };
+    }
+    return lock.result;
+  }
+
+  /**
+   * Automatycznie zamyka kanał ticketa po poprawnym wystawieniu Legit Checka (automatycznym lub ręcznym na #legit-check).
+   * Działa również dla klientów bez roli Realizator (zamykanie wykonuje sam system po weryfikacji opinii).
+   */
+  async autoCloseTicketAfterVouch(guild, ticket, guildConfig, actorUser, reason = 'Legit Check wystawiony') {
+    const lock = await this.locks.runExclusive(`ticket:${ticket.id}`, async () => {
+      const fresh = this.db.getTicketById(ticket.guildId, ticket.id);
+      if (!fresh || fresh.status === 'CLOSED') {
+        return { ok: false };
+      }
+
+      this.raffleManager.cancelRaffle(ticket.id);
+
+      const closed = this.db.closeTicket(ticket.guildId, ticket.id, actorUser?.id || 'system', reason);
+      if (!closed) return { ok: false };
+
+      await this.revokeLegitCheckWriteAccessIfDone(guild, guildConfig, fresh.creatorId);
+
+      this.db.logAudit(ticket.guildId, ticket.id, actorUser?.id || 'system', 'TICKET_AUTO_CLOSED_VOUCH', {
+        reason,
+      });
+
+      const channel =
+        guild.channels.cache.get(fresh.channelId) ||
+        (await guild.channels.fetch(fresh.channelId).catch(() => null));
+
+      const updated = this.db.getTicketById(ticket.guildId, ticket.id);
+      if (channel && channel.isTextBased()) {
+        await this.refreshTicketMainMessage(channel, updated);
+      }
+
+      let transcriptBuffer = null;
+      const transcriptFileName = `transcript-ticket-${fresh.ticketNumber}.html`;
+      if (channel && channel.isTextBased()) {
+        try {
+          const att = await generateTranscriptAttachment(channel, updated);
+          transcriptBuffer = att.attachment;
+        } catch (err) {
+          this.logger.error(`Błąd generowania transkryptu dla ticketa #${fresh.ticketNumber}:`, err);
+        }
+      }
+
+      const logFiles = transcriptBuffer
+        ? [new AttachmentBuilder(transcriptBuffer, { name: transcriptFileName })]
+        : [];
+
+      await this.sendLogNotification(
+        guild,
+        guildConfig,
+        {
+          title: `🔒 Auto-zamknięto Ticket #${fresh.ticketNumber} (Legit Check)`,
+          color: COLORS.SUCCESS_GREEN,
+          fields: [
+            { name: 'Klient', value: `<@${fresh.creatorId}> (\`${fresh.creatorId}\`)`, inline: true },
+            {
+              name: 'Realizator',
+              value: fresh.claimedBy ? `<@${fresh.claimedBy}>` : '`Nieprzejęty`',
+              inline: true,
+            },
+            { name: 'Powód', value: reason, inline: false },
+          ],
+        },
+        logFiles
+      );
+
+      if (guildConfig.dmTranscripts) {
+        const creatorUser = await this.client.users.fetch(fresh.creatorId).catch(() => null);
+        if (creatorUser) {
+          const dmEmbed = new EmbedBuilder()
+            .setColor(COLORS.SUCCESS_GREEN)
+            .setTitle(`✅ Ticket #${fresh.ticketNumber} zamknięty po wystawieniu Legit Checka`)
+            .setDescription(
+              [
+                `> 🏠 **Serwer:** ${sanitizeUserText(guild.name, 100)}`,
+                `> 📝 **Powód:** ${reason}`,
+              ].join('\n')
+            )
+            .setTimestamp();
+
+          const dmFiles = transcriptBuffer
+            ? [new AttachmentBuilder(transcriptBuffer, { name: transcriptFileName })]
+            : [];
+
+          await creatorUser
+            .send({
+              embeds: [dmEmbed],
+              files: dmFiles,
+              allowedMentions: safeAllowedMentions(),
+            })
+            .catch(() => { });
+        }
+      }
+
+      if (channel && channel.isTextBased()) {
+        const em = createEmojiResolver(guild);
+        const closingEmbed = new EmbedBuilder()
+          .setColor(COLORS.SUCCESS_GREEN)
+          .setDescription(
+            `${em.uiText('success')} Legit Check został zweryfikowany! Kanał zostanie automatycznie zamknięty za **${Math.max(1, Math.round(LIMITS.CLOSE_DELETE_DELAY_MS / 1000))}s**.`
+          );
+
+        await channel
+          .send({
+            embeds: [closingEmbed],
+            allowedMentions: safeAllowedMentions(),
+          })
+          .catch(() => { });
+
+        const timer = setTimeout(() => {
+          channel.delete(`Auto-zamknięcie ticketa #${fresh.ticketNumber} po wystawieniu Legit Checka`).catch(() => { });
+        }, LIMITS.CLOSE_DELETE_DELAY_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+      }
+
+      return { ok: true };
+    });
+
+    return lock.acquired ? lock.result : { ok: false };
+  }
+
+  /**
+   * Nasłuchuje wiadomości na kanale #legit-check (Events.MessageCreate):
+   * - Zwykły użytkownik może wysłać WYŁĄCZNIE dokładny wzór swojej zakończonej wymiany!
+   * - Każdą inną wiadomość bot usuwa i podpowiada (na 8s) poprawny wzór.
+   * - Po poprawnym wystawieniu wzoru bot oznacza vouch_sent = 1, reaguje :success: i automatycznie zamyka kanał ticketa!
+   */
+  async handleLegitCheckMessage(message) {
+    if (!message || !message.guild || message.author?.bot || message.webhookId) return;
+
+    const guild = message.guild;
+    const guildConfig = this.db.getOrCreateGuildConfig(guild.id);
+    if (!guildConfig.legitCheckChannelId || message.channelId !== guildConfig.legitCheckChannelId) {
+      return;
+    }
+
+    // Administratorzy mogą pisać na #legit-check swobodnie — ale po ich wiadomości też odświeżamy wzór na sam dół!
+    const member = message.member || (await guild.members.fetch(message.author.id).catch(() => null));
+    if (member && isAdmin(member, guildConfig)) {
+      await this.refreshLegitCheckStickyMessage(message.channel, guildConfig);
+      return;
+    }
+
+    const trimmedContent = String(message.content || '').trim();
+    const startsWithRep = /^\+rep\b/i.test(trimmedContent);
+
+    // 1. Zwykła wiadomość (niezaczynająca się od +rep) -> ciche usunięcie, brak jakiejkolwiek odpowiedzi
+    if (!startsWithRep) {
+      await message.delete().catch(() => { });
+      return;
+    }
+
+    // 2. Wiadomość +rep od osoby bez zrealizowanego ticketa -> ciche usunięcie, brak odpowiedzi
+    const pendingTickets = this.db.getPendingVouchTicketsByCreator(guild.id, message.author.id);
+    if (pendingTickets.length === 0) {
+      await message.delete().catch(() => { });
+      return;
+    }
+
+    let matchedTicket = null;
+    let primaryExpected = null;
+
+    for (const t of pendingTickets) {
+      const realizatorId = t.claimedBy || t.completedBy;
+      const expected = formatLegitCheckText(t, realizatorId);
+      if (!primaryExpected) primaryExpected = expected;
+      if (matchesLegitCheckPattern(message.content, expected)) {
+        matchedTicket = t;
+        break;
+      }
+    }
+
+    // 3. Błędnie zrobiony +rep od osoby ze zrealizowanym ticketem -> usuwa wiadomość i powiadamia wyłącznie na PV (DM)
+    if (!matchedTicket) {
+      await message.delete().catch(() => { });
+      await message.author
+        .send({
+          content: `❌ Nieprawidłowy wzór Legit Check na <#${message.channelId}> (**${sanitizeUserText(guild.name, 80)}**)! Wklej dokładnie poniższą treść:\n\`${primaryExpected}\``,
+          allowedMentions: safeAllowedMentions(),
+        })
+        .catch(() => { });
+      return;
+    }
+
+    const lock = await this.locks.runExclusive(`vouch:${matchedTicket.id}`, async () => {
+      const marked = this.db.markVouchSent(guild.id, matchedTicket.id);
+      if (!marked) {
+        // Już wcześniej wystawiony
+        await message.delete().catch(() => { });
+        return;
+      }
+
+      this.db.logAudit(guild.id, matchedTicket.id, message.author.id, 'VOUCH_SENT_MANUAL', {
+        realizatorId: matchedTicket.claimedBy || matchedTicket.completedBy,
+        channelId: message.channelId,
+        messageId: message.id,
+      });
+
+      // Zareaguj ikoną sukcesu na zweryfikowanym Legit Checku
+      const em = createEmojiResolver(guild);
+      const reactEmoji = em.uiComp('success');
+      await message.react(typeof reactEmoji === 'string' ? reactEmoji : reactEmoji.id).catch(() => {
+        message.react('✅').catch(() => { });
+      });
+
+      // Odśwież panel ze wzorem na sam dół kanału #legit-check (zawsze najnowsza wiadomość)
+      await this.refreshLegitCheckStickyMessage(message.channel, guildConfig);
+
+      // Automatycznie zamknij kanał ticketa klienta
+      const updated = this.db.getTicketById(guild.id, matchedTicket.id);
+      await this.autoCloseTicketAfterVouch(
+        guild,
+        updated,
+        guildConfig,
+        message.author,
+        'Legit Check wystawiony ręcznie na #legit-check'
+      );
+    });
+
+    return lock;
+  }
+
+  /**
+   * Usuwa poprzednią wiadomość informacyjną (wzór + baner) na #legit-check i wysyła ją ponownie na sam dół,
+   * aby zawsze była najnowszą wiadomością na kanale. Chronione mutexem przed duplikatami.
+   */
+  async refreshLegitCheckStickyMessage(legitChannel, guildConfig) {
+    if (!legitChannel || !legitChannel.isTextBased()) return;
+    const guild = legitChannel.guild;
+
+    await this.locks.runExclusive(`sticky_legit:${guild.id}`, async () => {
+      const freshCfg = this.db.getOrCreateGuildConfig(guild.id);
+      const deletedIds = new Set();
+
+      if (freshCfg.legitCheckStickyMessageId) {
+        try {
+          const oldMsg = await legitChannel.messages.fetch(freshCfg.legitCheckStickyMessageId);
+          await oldMsg.delete();
+          deletedIds.add(oldMsg.id);
+        } catch {
+          // Wiadomość mogła już zostać usunięta
+        }
+      }
+
+      // Usuń również ewentualne wcześniejsze wiadomości bota (niebędące webhookami) z ostatnich 10 wpisów
+      const recent = await legitChannel.messages.fetch({ limit: 10 }).catch(() => null);
+      if (recent) {
+        for (const msg of recent.values()) {
+          if (
+            msg.author?.id === this.client.user?.id &&
+            !msg.webhookId &&
+            !deletedIds.has(msg.id)
+          ) {
+            await msg.delete().catch(() => { });
+          }
+        }
+      }
+
+      const payload = buildLegitCheckInfoPayload(freshCfg, guild);
+      const sent = await legitChannel
+        .send({
+          ...payload,
+          allowedMentions: safeAllowedMentions(),
+        })
+        .catch((err) => {
+          this.logger.warn('Nie udało się odświeżyć wiadomości sticky na #legit-check:', err.message);
+          return null;
+        });
+
+      if (sent) {
+        this.db.updateGuildConfig(guild.id, { legitCheckStickyMessageId: sent.id });
+      }
+    });
+  }
+
+  /**
+   * Obsługuje wysłanie Legit Checka przez modal przycisku "Wystaw Legit Check" na #legit-check.
+   * Dzięki temu wszelkie błędy wzoru zwracane są jako prawdziwe lokalne "Only you can see this / Dismiss message"!
+   */
+  async handleLegitCheckModalSubmit(interaction, rawText) {
+    const guild = interaction.guild;
+    const guildConfig = this.db.getOrCreateGuildConfig(guild.id);
+
+    if (!guildConfig.legitCheckChannelId) {
+      return { ok: false, error: 'Kanał `#legit-check` nie został jeszcze skonfigurowany (`/setup all`).' };
+    }
+
+    const pendingTickets = this.db.getPendingVouchTicketsByCreator(guild.id, interaction.user.id);
+    if (pendingTickets.length === 0) {
+      return {
+        ok: false,
+        error: 'Nie masz żadnej zakończonej wymiany oczekującej na wystawienie Legit Checka.',
+      };
+    }
+
+    let matchedTicket = null;
+    let primaryExpected = null;
+
+    for (const t of pendingTickets) {
+      const realizatorId = t.claimedBy || t.completedBy;
+      const expected = formatLegitCheckText(t, realizatorId);
+      if (!primaryExpected) primaryExpected = expected;
+      if (matchesLegitCheckPattern(rawText, expected)) {
+        matchedTicket = t;
+        break;
+      }
+    }
+
+    if (!matchedTicket) {
+      return {
+        ok: false,
+        error: `Nieprawidłowy wzór! Wklej dokładnie poniższą linijkę:\n\`\`\`\n${primaryExpected}\n\`\`\``,
+      };
+    }
+
+    const legitChannel =
+      guild.channels.cache.get(guildConfig.legitCheckChannelId) ||
+      (await guild.channels.fetch(guildConfig.legitCheckChannelId).catch(() => null));
+
+    if (!legitChannel || !legitChannel.isTextBased()) {
+      return { ok: false, error: 'Kanał `#legit-check` jest niedostępny.' };
+    }
+
+    const botMember = guild.members.me || (await guild.members.fetchMe().catch(() => null));
+    if (!botMember?.permissionsIn(legitChannel).has(PermissionFlagsBits.ManageWebhooks)) {
+      return {
+        ok: false,
+        error: 'Bot potrzebuje uprawnienia **Zarządzanie webhookami (`Manage Webhooks`)** na `#legit-check`.',
+      };
+    }
+
+    const lock = await this.locks.runExclusive(`vouch:${matchedTicket.id}`, async () => {
+      const fresh = this.db.getTicketById(guild.id, matchedTicket.id);
+      if (!fresh || fresh.vouchSent) {
+        return { ok: false, error: 'Legit Check dla tego ticketa został już wystawiony.' };
+      }
+
+      const realizatorId = fresh.claimedBy || fresh.completedBy;
+      const webhooks = await legitChannel.fetchWebhooks();
+      let webhook = webhooks.find((wh) => wh.owner?.id === this.client.user.id);
+      if (!webhook) {
+        webhook = await legitChannel.createWebhook({
+          name: 'Ticket Bot Legit Check',
+          reason: 'Wystawianie Legit Check — Ticket Bot',
+        });
+      }
+
+      const displayName = sanitizeWebhookUsername(
+        interaction.member?.displayName || interaction.user.globalName || interaction.user.username
+      );
+      const avatarURL = interaction.user.displayAvatarURL({ extension: 'png', size: 256 });
+      const content = formatLegitCheckText(fresh, realizatorId);
+
+      const sentMsg = await webhook.send({
+        content,
+        username: displayName,
+        avatarURL,
+        allowedMentions: safeAllowedMentions({ users: [realizatorId] }),
+      });
+
+      this.db.markVouchSent(guild.id, matchedTicket.id);
+      this.db.logAudit(guild.id, matchedTicket.id, interaction.user.id, 'VOUCH_SENT_MODAL', {
+        realizatorId,
+        channelId: legitChannel.id,
+        messageId: sentMsg.id,
+      });
+
+      await this.refreshLegitCheckStickyMessage(legitChannel, guildConfig);
+
+      const updated = this.db.getTicketById(guild.id, matchedTicket.id);
+      await this.autoCloseTicketAfterVouch(
+        guild,
+        updated,
+        guildConfig,
+        interaction.user,
+        'Legit Check wystawiony przez panel #legit-check'
+      );
+
+      const jumpUrl = `https://discord.com/channels/${guild.id}/${legitChannel.id}/${sentMsg.id}`;
+      return { ok: true, jumpUrl, channelId: legitChannel.id };
+    });
+
+    return lock.acquired ? lock.result : { ok: false, error: 'Trwa przetwarzanie Twojego Legit Checka.' };
+  }
+
+  /**
+   * Dodaje dowolnego członka serwera do bieżącego kanału ticketa (opcja "Dodaj osobę").
+   */
+  async handleAddUserToTicket(interaction, ticket, guildConfig, targetUser) {
+    if (ticket.status === 'CLOSED') {
+      return { ok: false, error: 'Nie można dodawać osób do zamkniętego ticketa.' };
+    }
+    if (!targetUser || targetUser.bot) {
+      return { ok: false, error: 'Nie można dodać bota do ticketa.' };
+    }
+
+    const member = await interaction.guild.members.fetch(targetUser.id).catch(() => null);
+    if (!member) {
+      return { ok: false, error: 'Wybrany użytkownik nie znajduje się na tym serwerze.' };
+    }
+
+    await interaction.channel.permissionOverwrites.edit(targetUser.id, {
+      ViewChannel: true,
+      SendMessages: true,
+      ReadMessageHistory: true,
+      AttachFiles: true,
+      EmbedLinks: true,
+    });
+
+    this.db.logAudit(ticket.guildId, ticket.id, interaction.user.id, 'USER_ADDED', {
+      targetId: targetUser.id,
+    });
+
+    const em = createEmojiResolver(interaction.guild);
+    await interaction.channel.send({
+      content: `${em.uiText('success')} <@${interaction.user.id}> dodał <@${targetUser.id}> do tego ticketa.`,
+      allowedMentions: safeAllowedMentions({ users: [targetUser.id] }),
+    });
+
+    await this.refreshTicketMainMessage(interaction.channel, ticket);
+    return { ok: true };
+  }
+
+  async handleNotifySeller(interaction, ticket, guildConfig) {
+    if (ticket.status === 'CLOSED' || ticket.status === 'COMPLETED') {
+      return { ok: false, error: 'Ten ticket jest już zakończony lub zamknięty.' };
+    }
+
+    const isCreator = interaction.user.id === ticket.creatorId;
+    if (!isCreator && !isAdmin(interaction.member, guildConfig)) {
+      return { ok: false, error: 'Tylko autor ticketa może użyć przycisku powiadomienia.' };
+    }
+
+    const now = Date.now();
+    const elapsed = now - (ticket.lastNotifyAt || 0);
+    if (elapsed < LIMITS.NOTIFY_SELLER_COOLDOWN_MS) {
+      const remainingSec = Math.ceil((LIMITS.NOTIFY_SELLER_COOLDOWN_MS - elapsed) / 1000);
+      const mins = Math.floor(remainingSec / 60);
+      const secs = remainingSec % 60;
+      return {
+        ok: false,
+        error: `Możesz ponownie powiadomić wymieniającego za **${mins}m ${secs}s**.`,
+      };
+    }
+
+    this.db.updateLastNotify(ticket.guildId, ticket.id, now);
+    this.db.logAudit(ticket.guildId, ticket.id, interaction.user.id, 'SELLER_NOTIFIED');
+
+    let mention = '';
+    const allowed = { users: [], roles: [] };
+    if (ticket.claimedBy) {
+      mention = `<@${ticket.claimedBy}>`;
+      allowed.users.push(ticket.claimedBy);
+    } else {
+      const { allowedRoleIds } = this.resolveAccessRoleIds(
+        interaction.guild,
+        guildConfig,
+        ticket.amountGrosze
+      );
+      if (allowedRoleIds.length > 0) {
+        mention = allowedRoleIds.map((id) => `<@&${id}>`).join(' ');
+        allowed.roles.push(...allowedRoleIds);
+      } else {
+        return { ok: false, error: 'Brak skonfigurowanej roli wymieniających lub ról limitowych (użyj `/setup`).' };
+      }
+    }
+
+    const em = createEmojiResolver(interaction.guild);
+    await interaction.channel.send({
+      content: `${em.uiText('bell')} ${mention} — klient <@${ticket.creatorId}> oczekuje na odpowiedź!`,
+      allowedMentions: safeAllowedMentions(allowed),
+    });
+
+    return { ok: true };
+  }
+
+  async handleCloseTicket(interaction, ticket, guildConfig, rawReason = '') {
+    if (ticket.status === 'CLOSED') {
+      return { ok: false, error: 'Ten ticket jest już zamykany lub zamknięty.' };
+    }
+
+    if (!canCloseTicket(interaction.member, ticket, guildConfig)) {
+      return { ok: false, error: 'Nie masz uprawnień do zamknięcia tego ticketa.' };
+    }
+
+    const reason = sanitizeUserText(rawReason, 200) || 'Brak podanego powodu';
+
+    const lock = await this.locks.runExclusive(`ticket:${ticket.id}`, async () => {
+      this.raffleManager.cancelRaffle(ticket.id);
+
+      const closed = this.db.closeTicket(ticket.guildId, ticket.id, interaction.user.id, reason);
+      if (!closed) {
+        return { ok: false, error: 'Ticket został już zamknięty.' };
+      }
+
+      await this.revokeLegitCheckWriteAccessIfDone(interaction.guild, guildConfig, ticket.creatorId);
+
+      this.db.logAudit(ticket.guildId, ticket.id, interaction.user.id, 'TICKET_CLOSED', { reason });
+
+      const updated = this.db.getTicketById(ticket.guildId, ticket.id);
+      await this.refreshTicketMainMessage(interaction.channel, updated);
+
+      let transcriptBuffer = null;
+      let transcriptFileName = `transcript-ticket-${ticket.ticketNumber}.html`;
+      try {
+        const att = await generateTranscriptAttachment(interaction.channel, updated);
+        transcriptBuffer = att.attachment;
+        transcriptFileName = att.name;
+      } catch (err) {
+        this.logger.error(`Błąd generowania transkryptu dla ticketa #${ticket.ticketNumber}:`, err);
+      }
+
+      const logFiles = transcriptBuffer
+        ? [new AttachmentBuilder(transcriptBuffer, { name: transcriptFileName })]
+        : [];
+
+      await this.sendLogNotification(
+        interaction.guild,
+        guildConfig,
+        {
+          title: `🔒 Zamknięto Ticket #${ticket.ticketNumber}`,
+          color: COLORS.WARNING_RED,
+          fields: [
+            { name: 'Klient', value: `<@${ticket.creatorId}> (\`${ticket.creatorId}\`)`, inline: true },
+            { name: 'Zamknął', value: `<@${interaction.user.id}>`, inline: true },
+            {
+              name: 'Wymieniający',
+              value: ticket.claimedBy ? `<@${ticket.claimedBy}>` : '`Nieprzejęty`',
+              inline: true,
+            },
+            { name: 'Powód', value: reason, inline: false },
+          ],
+        },
+        logFiles
+      );
+
+      if (guildConfig.dmTranscripts) {
+        const creatorUser = await this.client.users.fetch(ticket.creatorId).catch(() => null);
+        if (creatorUser) {
+          const dmEmbed = new EmbedBuilder()
+            .setColor(COLORS.BRAND_PURPLE)
+            .setTitle(`🔒 Ticket #${ticket.ticketNumber} został zamknięty`)
+            .setDescription(
+              [
+                `> 🏠 **Serwer:** ${sanitizeUserText(interaction.guild.name, 100)}`,
+                `> 👤 **Zamknięty przez:** <@${interaction.user.id}>`,
+                `> 📝 **Powód:** ${reason}`,
+              ].join('\n')
+            )
+            .setTimestamp();
+
+          const dmFiles = transcriptBuffer
+            ? [new AttachmentBuilder(transcriptBuffer, { name: transcriptFileName })]
+            : [];
+
+          await creatorUser
+            .send({
+              embeds: [dmEmbed],
+              files: dmFiles,
+              allowedMentions: safeAllowedMentions(),
+            })
+            .catch(() => { });
+        }
+      }
+
+      const closingEmbed = new EmbedBuilder()
+        .setColor(COLORS.WARNING_RED)
+        .setDescription(
+          `🔒 Ticket zostanie usunięty za **${LIMITS.CLOSE_DELETE_DELAY_MS / 1000}s**.\n**Zamknięty przez:** <@${interaction.user.id}>\n**Powód:** ${reason}`
+        );
+
+      await interaction.channel
+        .send({
+          embeds: [closingEmbed],
+          allowedMentions: safeAllowedMentions(),
+        })
+        .catch(() => { });
+
+      const channelToDelete = interaction.channel;
+      const timer = setTimeout(() => {
+        channelToDelete.delete(`Ticket #${ticket.ticketNumber} zamknięty przez ${interaction.user.tag}`).catch(() => { });
+      }, LIMITS.CLOSE_DELETE_DELAY_MS);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      return { ok: true };
+    });
+
+    if (!lock.acquired) {
+      return { ok: false, error: 'Ten ticket jest już w trakcie zamykania.' };
+    }
+    return lock.result;
+  }
+
+  async grantLegitCheckWriteAccess(guild, guildConfig, userId) {
+    if (!guildConfig?.legitCheckChannelId || !userId) return;
+    const legitCh =
+      guild.channels.cache.get(guildConfig.legitCheckChannelId) ||
+      (await guild.channels.fetch(guildConfig.legitCheckChannelId).catch(() => null));
+    if (!legitCh || !legitCh.permissionOverwrites) return;
+    await legitCh.permissionOverwrites
+      .edit(userId, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true })
+      .catch(() => { });
+  }
+
+  async revokeLegitCheckWriteAccessIfDone(guild, guildConfig, userId) {
+    if (!guildConfig?.legitCheckChannelId || !userId) return;
+    const stillPending = this.db.getPendingVouchTicketsByCreator(guild.id, userId);
+    if (stillPending.length > 0) return;
+
+    const legitCh =
+      guild.channels.cache.get(guildConfig.legitCheckChannelId) ||
+      (await guild.channels.fetch(guildConfig.legitCheckChannelId).catch(() => null));
+    if (!legitCh || !legitCh.permissionOverwrites) return;
+    await legitCh.permissionOverwrites.delete(userId).catch(() => { });
+  }
+
+  async sendLogNotification(guild, guildConfig, embedSpec, files = []) {
+    if (!guildConfig?.logChannelId) return;
+    const logChannel =
+      guild.channels.cache.get(guildConfig.logChannelId) ||
+      (await guild.channels.fetch(guildConfig.logChannelId).catch(() => null));
+
+    if (!logChannel || !logChannel.isTextBased()) return;
+
+    const embed = new EmbedBuilder()
+      .setColor(embedSpec.color || COLORS.BRAND_PURPLE)
+      .setTitle(embedSpec.title)
+      .addFields(embedSpec.fields || [])
+      .setTimestamp();
+
+    await logChannel
+      .send({
+        embeds: [embed],
+        files,
+        allowedMentions: safeAllowedMentions(),
+      })
+      .catch((err) => {
+        this.logger.warn('Nie udało się wysłać logu na kanał logów:', err.message);
+      });
+  }
+}
+
+module.exports = { TicketService };

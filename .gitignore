@@ -1,0 +1,21 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
+
+# Database & runtime data
+data/
+*.db
+*.db-wal
+*.db-shm
+logs/
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,568 @@
+'use strict';
+
+const { MessageFlags } = require('discord.js');
+const { CATEGORY_MAP } = require('../../config/defaults');
+const { commandsMap } = require('../commands');
+const { calculateExchange, calculateReverseExchange } = require('../services/calculator');
+const {
+  buildAddUserModal,
+  buildCalculatorModal,
+  buildCalculatorResultPayload,
+  buildCategoryModal,
+  buildCloseReasonModal,
+  buildFeesDetailPayload,
+  buildLegitCheckModal,
+  formatLegitCheckText,
+} = require('../services/ui');
+const { canCloseTicket, isSeller } = require('../security/permissions');
+const { parseCurrencyAmount, safeAllowedMentions } = require('../security/sanitize');
+
+function parsePositiveInt(raw) {
+  if (!/^\d{1,12}$/.test(String(raw ?? ''))) return null;
+  const n = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+async function safeEphemeralError(interaction, content) {
+  try {
+    if (interaction.deferred || interaction.replied) {
+      await interaction.followUp({ content, flags: MessageFlags.Ephemeral });
+    } else {
+      await interaction.reply({ content, flags: MessageFlags.Ephemeral });
+    }
+  } catch {
+    // Interakcja mogła wygasnąć
+  }
+}
+
+/**
+ * Zwraca zweryfikowany rekord ticketa dla bieżącego kanału i serwera (ochrona przed IDOR).
+ */
+function resolveVerifiedTicket(interaction, rawTicketId, db) {
+  const ticketId = parsePositiveInt(rawTicketId);
+  if (!ticketId) return null;
+
+  const ticket = db.getTicketById(interaction.guildId, ticketId);
+  if (!ticket) return null;
+
+  if (ticket.guildId !== interaction.guildId || ticket.channelId !== interaction.channelId) {
+    return null;
+  }
+
+  return ticket;
+}
+
+function createInteractionHandler(ctx) {
+  const { db, logger, rateLimiter, raffleManager, ticketService } = ctx;
+
+  return async function handleInteraction(interaction) {
+    if (!interaction.inGuild() || !interaction.guild) {
+      if (interaction.isRepliable()) {
+        const msg = interaction.guildId
+          ? '❌ Bot nie znajduje się na liście członków tego serwera (został dodany tylko jako aplikacja użytkownika). Zaproś go na serwer jako **bota serwerowego** ze scope `bot applications.commands`, aby mógł tworzyć kanały ticketów.'
+          : '❌ Ten bot działa wyłącznie na serwerach Discord.';
+        await safeEphemeralError(interaction, msg);
+      }
+      return;
+    }
+
+    const globalLimit = rateLimiter.consume(`global:${interaction.user.id}`, 12, 10_000);
+    if (!globalLimit.allowed) {
+      if (interaction.isRepliable()) {
+        await safeEphemeralError(
+          interaction,
+          `⏳ Zbyt wiele akcji naraz. Spróbuj ponownie za **${Math.ceil(globalLimit.retryAfterMs / 1000)}s**.`
+        );
+      }
+      return;
+    }
+
+    try {
+      if (interaction.isChatInputCommand()) {
+        const command = commandsMap.get(interaction.commandName);
+        if (!command) return;
+        await command.execute(interaction, ctx);
+        return;
+      }
+
+      if (interaction.isStringSelectMenu()) {
+        await handleSelectMenu(interaction);
+        return;
+      }
+
+      if (interaction.isButton()) {
+        await handleButton(interaction);
+        return;
+      }
+
+      if (interaction.isModalSubmit()) {
+        await handleModalSubmit(interaction);
+        return;
+      }
+    } catch (err) {
+      logger.error(`Nieobsłużony błąd w interakcji (${interaction.type} / ${interaction.customId || interaction.commandName}):`, err);
+      if (interaction.isRepliable()) {
+        await safeEphemeralError(
+          interaction,
+          '❌ Wystąpił nieoczekiwany błąd podczas przetwarzania żądania. Spróbuj ponownie później.'
+        );
+      }
+    }
+  };
+
+  async function handleSelectMenu(interaction) {
+    const customId = interaction.customId;
+
+    // A) Lista Prowizji — podgląd prowizji dla wybranej metody
+    if (customId === 'exchange:fees_select') {
+      const fromId = interaction.values?.[0];
+      const payload = buildFeesDetailPayload(fromId, interaction.guild);
+      if (!payload) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono prowizji dla tej metody.');
+      }
+      await interaction.reply({
+        ...payload,
+        allowedMentions: safeAllowedMentions(),
+      });
+      return undefined;
+    }
+
+    // B) Wybór kategorii na panelu "Stwórz Ticket"
+    if (customId === 'ticket:panel_select') {
+      const categoryId = interaction.values?.[0];
+      if (!CATEGORY_MAP.has(categoryId)) {
+        return safeEphemeralError(interaction, '❌ Nieprawidłowa kategoria ticketa.');
+      }
+
+      const bl = db.getBlacklistEntry(interaction.guildId, interaction.user.id);
+      if (bl) {
+        return safeEphemeralError(
+          interaction,
+          `🚫 Nie możesz otwierać ticketów (jesteś na czarnej liście).\n**Powód:** ${bl.reason || 'Brak podanego powodu'}`
+        );
+      }
+
+      const createRate = rateLimiter.consume(`open_modal:${interaction.guildId}:${interaction.user.id}`, 5, 60_000);
+      if (!createRate.allowed) {
+        return safeEphemeralError(
+          interaction,
+          `⏳ Poczekaj **${Math.ceil(createRate.retryAfterMs / 1000)}s** przed otwarciem kolejnego formularza.`
+        );
+      }
+
+      const modal = buildCategoryModal(categoryId, interaction.guild);
+      if (!modal) {
+        return safeEphemeralError(interaction, '❌ Nie udało się zbudować formularza.');
+      }
+
+      await interaction.showModal(modal);
+      return undefined;
+    }
+
+    // C) Menu "Zarządzaj wymianą" wewnątrz ticketa
+    if (customId.startsWith('ticket:manage:')) {
+      const rawTicketId = customId.slice('ticket:manage:'.length);
+      const ticket = resolveVerifiedTicket(interaction, rawTicketId, db);
+      if (!ticket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono aktywnego ticketa dla tego kanału.');
+      }
+
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      const action = interaction.values?.[0];
+
+      // Opcja "Powiadom Wymieniającego" jest dostępna dla autora ticketa (lub Admina)
+      if (action === 'notify') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const result = await ticketService.handleNotifySeller(interaction, ticket, guildConfig);
+        await ticketService.refreshTicketMainMessage(interaction.channel, db.getTicketById(ticket.guildId, ticket.id));
+        return interaction.editReply({
+          content: result.ok ? '✅ Powiadomiono wymieniającego!' : `❌ ${result.error}`,
+        });
+      }
+
+      // Ścisła blokada: wszystkie pozostałe akcje zarządzania wyłącznie dla roli Realizator (lub Admina)
+      if (!isSeller(interaction.member, guildConfig)) {
+        return safeEphemeralError(
+          interaction,
+          '❌ Tylko osoby z rolą **Realizator** (lub Administracja) mogą zarządzać ticketem.'
+        );
+      }
+
+      if (action === 'claim') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const result = await raffleManager.startRaffle({
+          channel: interaction.channel,
+          ticket,
+          initiatorMember: interaction.member,
+          guildConfig,
+        });
+        await ticketService.refreshTicketMainMessage(interaction.channel, db.getTicketById(ticket.guildId, ticket.id));
+        return interaction.editReply({
+          content: result.ok
+            ? '🎲 Rozpoczęto losowanie przejęcia ticketa! Jesteś zapisany na liście.'
+            : `❌ ${result.error}`,
+        });
+      }
+
+      if (action === 'unclaim') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const result = await ticketService.handleUnclaim(interaction, ticket, guildConfig);
+        return interaction.editReply({
+          content: result.ok ? '✅ Odprzejęto ticketa.' : `❌ ${result.error}`,
+        });
+      }
+
+      if (action === 'complete') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const result = await ticketService.handleCompleteTransaction(interaction, ticket, guildConfig);
+        return interaction.editReply({
+          content: result.ok ? '✅ Transakcja została oznaczona jako zakończona.' : `❌ ${result.error}`,
+        });
+      }
+
+      if (action === 'add_user') {
+        if (ticket.status === 'CLOSED') {
+          return safeEphemeralError(interaction, '❌ Ten ticket jest już zamknięty.');
+        }
+        await interaction.showModal(buildAddUserModal(ticket.id));
+        return undefined;
+      }
+
+      if (action === 'edit') {
+        return safeEphemeralError(
+          interaction,
+          '❌ Zmiana ustawień ticketa po jego utworzeniu jest wyłączona.'
+        );
+      }
+
+      if (action === 'close') {
+        if (ticket.status === 'CLOSED') {
+          return safeEphemeralError(interaction, '❌ Ten ticket jest już zamknięty.');
+        }
+        if (!canCloseTicket(interaction.member, ticket, guildConfig)) {
+          return safeEphemeralError(
+            interaction,
+            '❌ Tylko przejmujący **Realizator** (lub Administracja) może zamknąć ten ticket.'
+          );
+        }
+        await interaction.showModal(buildCloseReasonModal(ticket.id));
+        return undefined;
+      }
+
+      return safeEphemeralError(interaction, '❌ Nieznana akcja.');
+    }
+
+    // D) Menu "Wybierz opcję..." na karcie Legit Check (po oznaczeniu wymiany jako zrealizowanej)
+    if (customId.startsWith('ticket:vouch_menu:')) {
+      const rawTicketId = customId.slice('ticket:vouch_menu:'.length);
+      const ticket = resolveVerifiedTicket(interaction, rawTicketId, db);
+      if (!ticket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono ticketa dla tego kanału.');
+      }
+
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      const action = interaction.values?.[0];
+
+      if (action === 'auto_vouch') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const result = await ticketService.handleAutoVouch(interaction, ticket, guildConfig);
+        return interaction.editReply({
+          content: result.ok
+            ? `✅ Twój Legit Check został automatycznie wystawiony na <#${result.channelId}>, a ticket zamyka się automatycznie!\n🔗 [Zobacz swoją opinię](${result.jumpUrl})`
+            : `❌ ${result.error}`,
+        });
+      }
+
+      if (action === 'copy_vouch') {
+        const realizatorId = ticket.claimedBy || ticket.completedBy;
+        const text = formatLegitCheckText(ticket, realizatorId);
+        return interaction.reply({
+          content: `\`\`\`\n${text}\n\`\`\``,
+          flags: MessageFlags.Ephemeral,
+          allowedMentions: safeAllowedMentions(),
+        });
+      }
+
+      if (action === 'close') {
+        if (ticket.status === 'CLOSED') {
+          return safeEphemeralError(interaction, '❌ Ten ticket jest już zamknięty.');
+        }
+        if (!canCloseTicket(interaction.member, ticket, guildConfig)) {
+          return safeEphemeralError(
+            interaction,
+            '❌ Tylko przejmujący **Realizator** (lub Administracja) może ręcznie zamknąć ten ticket. Klient zamyka ticket automatycznie po wystawieniu Legit Checka.'
+          );
+        }
+        await interaction.showModal(buildCloseReasonModal(ticket.id));
+        return undefined;
+      }
+
+      return safeEphemeralError(interaction, '❌ Nieznana opcja.');
+    }
+
+    return undefined;
+  }
+
+  async function handleButton(interaction) {
+    const customId = interaction.customId;
+
+    // A) Przyciski kalkulatora na panelu #oblicz-prowizje
+    if (customId === 'exchange:calc_forward') {
+      await interaction.showModal(buildCalculatorModal('forward', interaction.guild));
+      return undefined;
+    }
+
+    if (customId === 'exchange:calc_reverse') {
+      await interaction.showModal(buildCalculatorModal('reverse', interaction.guild));
+      return undefined;
+    }
+
+    // A2) Przycisk "Wystaw Legit Check" na przypiętym panelu #legit-check (prawdziwy Ephemeral "Dismiss message")
+    if (customId === 'legit:open_modal') {
+      await interaction.showModal(buildLegitCheckModal());
+      return undefined;
+    }
+
+    // B) Przycisk "Oznacz jako zrealizowane" na panelu ticketa
+    if (customId.startsWith('ticket:complete_btn:')) {
+      const rawTicketId = customId.slice('ticket:complete_btn:'.length);
+      const ticket = resolveVerifiedTicket(interaction, rawTicketId, db);
+      if (!ticket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono aktywnego ticketa.');
+      }
+
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      if (!isSeller(interaction.member, guildConfig)) {
+        return safeEphemeralError(
+          interaction,
+          '❌ Tylko osoby z rolą **Realizator** (lub Administracja) mogą oznaczyć wymianę jako zrealizowaną.'
+        );
+      }
+
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await ticketService.handleCompleteTransaction(interaction, ticket, guildConfig);
+      return interaction.editReply({
+        content: result.ok
+          ? '✅ Wymiana została oznaczona jako zrealizowana i wysłano panel Legit Check.'
+          : `❌ ${result.error}`,
+      });
+    }
+
+    // B2) Przycisk "Wystaw automatycznie" (wysyła +rep webhookiem jako klient na #legit-check)
+    if (customId.startsWith('ticket:auto_vouch:')) {
+      const rawTicketId = customId.slice('ticket:auto_vouch:'.length);
+      const ticket = resolveVerifiedTicket(interaction, rawTicketId, db);
+      if (!ticket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono ticketa.');
+      }
+
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await ticketService.handleAutoVouch(interaction, ticket, guildConfig);
+      return interaction.editReply({
+        content: result.ok
+          ? `✅ Twój Legit Check został automatycznie wystawiony na <#${result.channelId}>!\n🔗 [Zobacz swoją opinię](${result.jumpUrl})`
+          : `❌ ${result.error}`,
+      });
+    }
+
+    // B3) Przycisk "Kopiuj wzór" (zwraca gotową treść +rep do ręcznego skopiowania)
+    if (customId.startsWith('ticket:copy_vouch:')) {
+      const rawTicketId = customId.slice('ticket:copy_vouch:'.length);
+      const ticket = resolveVerifiedTicket(interaction, rawTicketId, db);
+      if (!ticket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono ticketa.');
+      }
+      const realizatorId = ticket.claimedBy || ticket.completedBy;
+      const text = formatLegitCheckText(ticket, realizatorId);
+      return interaction.reply({
+        content: `\`\`\`\n${text}\n\`\`\``,
+        flags: MessageFlags.Ephemeral,
+        allowedMentions: safeAllowedMentions(),
+      });
+    }
+
+    // C) Przycisk "Powiadom Wymieniającego 🔔"
+    if (customId.startsWith('ticket:notify_seller:')) {
+      const rawTicketId = customId.slice('ticket:notify_seller:'.length);
+      const ticket = resolveVerifiedTicket(interaction, rawTicketId, db);
+      if (!ticket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono aktywnego ticketa.');
+      }
+
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await ticketService.handleNotifySeller(interaction, ticket, guildConfig);
+      return interaction.editReply({
+        content: result.ok ? '✅ Powiadomiono wymieniającego!' : `❌ ${result.error}`,
+      });
+    }
+
+    // C) Przycisk "🎲 Dołącz" w losowaniu przejęcia
+    if (customId.startsWith('ticket:raffle_join:')) {
+      const rawTicketId = customId.slice('ticket:raffle_join:'.length);
+      const ticket = resolveVerifiedTicket(interaction, rawTicketId, db);
+      if (!ticket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono aktywnego ticketa.');
+      }
+
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await raffleManager.joinRaffle({
+        ticket,
+        member: interaction.member,
+        guildConfig,
+      });
+      return interaction.editReply({
+        content: result.ok ? '🎲 Dołączyłeś do losowania przejęcia ticketa!' : `❌ ${result.error}`,
+      });
+    }
+
+    // D) Szybki przycisk "🔒 Zamknij ticketa" pod zakończoną transakcją
+    if (customId.startsWith('ticket:quick_close:')) {
+      const rawTicketId = customId.slice('ticket:quick_close:'.length);
+      const ticket = resolveVerifiedTicket(interaction, rawTicketId, db);
+      if (!ticket || ticket.status === 'CLOSED') {
+        return safeEphemeralError(interaction, '❌ Ten ticket został już zamknięty.');
+      }
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      if (!canCloseTicket(interaction.member, ticket, guildConfig)) {
+        return safeEphemeralError(interaction, '❌ Nie masz uprawnień do zamknięcia tego ticketa.');
+      }
+      await interaction.showModal(buildCloseReasonModal(ticket.id));
+      return undefined;
+    }
+
+    return undefined;
+  }
+
+  async function handleModalSubmit(interaction) {
+    const customId = interaction.customId;
+
+    // A) Wynik kalkulatora (forward / reverse)
+    if (customId.startsWith('exchange:calc_modal:')) {
+      const mode = customId.slice('exchange:calc_modal:'.length);
+      const isReverse = mode === 'reverse';
+
+      const rawAmount = interaction.fields.getTextInputValue('amount');
+      const fromMethod = interaction.fields.getStringSelectValues('from_method')?.[0];
+      const toMethod = interaction.fields.getStringSelectValues('to_method')?.[0];
+      const currencyCode = interaction.fields.getStringSelectValues('currency')?.[0] || 'PLN';
+
+      const parsed = parseCurrencyAmount(rawAmount);
+      if (!parsed.ok) {
+        return safeEphemeralError(interaction, `❌ ${parsed.error}`);
+      }
+
+      const calc = isReverse
+        ? calculateReverseExchange(parsed.cents, fromMethod, toMethod, currencyCode)
+        : calculateExchange(parsed.cents, fromMethod, toMethod, currencyCode);
+
+      if (!calc.ok) {
+        return safeEphemeralError(interaction, `❌ ${calc.error}`);
+      }
+
+      const payload = buildCalculatorResultPayload(calc, {
+        reverse: isReverse,
+        guild: interaction.guild,
+      });
+      await interaction.reply({
+        ...payload,
+        allowedMentions: safeAllowedMentions(),
+      });
+      return undefined;
+    }
+
+    // B) Utworzenie ticketa z formularza
+    if (customId.startsWith('ticket:modal_create:')) {
+      const categoryId = customId.slice('ticket:modal_create:'.length);
+      if (!CATEGORY_MAP.has(categoryId)) {
+        return safeEphemeralError(interaction, '❌ Nieprawidłowa kategoria ticketa.');
+      }
+
+      const createRate = rateLimiter.consume(`create_ticket:${interaction.guildId}:${interaction.user.id}`, 3, 120_000);
+      if (!createRate.allowed) {
+        return safeEphemeralError(
+          interaction,
+          `⏳ Otwierasz tickety zbyt szybko. Spróbuj ponownie za **${Math.ceil(createRate.retryAfterMs / 1000)}s**.`
+        );
+      }
+
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await ticketService.createTicketFromModal(interaction, categoryId);
+      if (!result.ok) {
+        return interaction.editReply({ content: `❌ ${result.error}` });
+      }
+
+      return interaction.editReply({
+        content: `✅ Twój ticket został utworzony: <#${result.channel.id}>`,
+      });
+    }
+
+    // C) Zablokowany stary modal edycji ustawień ticketa
+    if (customId.startsWith('ticket:modal_edit:')) {
+      return safeEphemeralError(
+        interaction,
+        '❌ Zmiana ustawień ticketa po jego utworzeniu jest wyłączona.'
+      );
+    }
+
+    // C2) Dodanie osoby do ticketa (User Picker modal)
+    if (customId.startsWith('ticket:modal_add_user:')) {
+      const rawTicketId = customId.slice('ticket:modal_add_user:'.length);
+      const ticket = resolveVerifiedTicket(interaction, rawTicketId, db);
+      if (!ticket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono ticketa dla tego kanału.');
+      }
+
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      if (!isSeller(interaction.member, guildConfig)) {
+        return safeEphemeralError(
+          interaction,
+          '❌ Tylko osoby z rolą **Realizator** (lub Administracja) mogą dodawać osoby do ticketa.'
+        );
+      }
+
+      const selectedUsers = interaction.fields.getSelectedUsers('target_user');
+      const targetUser = selectedUsers?.first();
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await ticketService.handleAddUserToTicket(interaction, ticket, guildConfig, targetUser);
+      return interaction.editReply({
+        content: result.ok ? `✅ Dodano <@${targetUser.id}> do ticketa.` : `❌ ${result.error}`,
+      });
+    }
+
+    // C3) Wysłanie Legit Checka przez modal z #legit-check (zawsze prawdziwy lokalny Ephemeral "Dismiss message")
+    if (customId === 'legit:submit_modal') {
+      const rawText = interaction.fields.getTextInputValue('vouch_text') || '';
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await ticketService.handleLegitCheckModalSubmit(interaction, rawText);
+      return interaction.editReply({
+        content: result.ok
+          ? `✅ Twój Legit Check został wystawiony na <#${result.channelId}>, a ticket zamyka się automatycznie!\n🔗 [Zobacz swoją opinię](${result.jumpUrl})`
+          : `❌ ${result.error}`,
+      });
+    }
+
+    // D) Zamknięcie ticketa z podaniem powodu
+    if (customId.startsWith('ticket:modal_close:')) {
+      const rawTicketId = customId.slice('ticket:modal_close:'.length);
+      const ticket = resolveVerifiedTicket(interaction, rawTicketId, db);
+      if (!ticket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono ticketa dla tego kanału.');
+      }
+
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      const reason = interaction.fields.getTextInputValue('reason') || '';
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await ticketService.handleCloseTicket(interaction, ticket, guildConfig, reason);
+      return interaction.editReply({
+        content: result.ok ? '✅ Ticket został zamknięty. Kanał zniknie za kilka sekund.' : `❌ ${result.error}`,
+      });
+    }
+
+    return undefined;
+  }
+}
+
+module.exports = { createInteractionHandler };

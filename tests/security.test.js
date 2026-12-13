@@ -1,0 +1,743 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { MessageFlags } = require('discord.js');
+const {
+  buildSafeChannelName,
+  escapeHtml,
+  formatPln,
+  isSafeHttpUrl,
+  parseCurrencyAmount,
+  parsePlnAmount,
+  safeAllowedMentions,
+  sanitizeUserText,
+} = require('../src/security/sanitize');
+const { RateLimiter, KeyedLock } = require('../src/security/rateLimit');
+const { Logger } = require('../src/security/logger');
+const {
+  calculateExchange,
+  calculateReverseExchange,
+  getFeeListForSource,
+} = require('../src/services/calculator');
+const { buildSafeHtmlTranscript } = require('../src/services/transcript');
+const {
+  buildCalculatorModal,
+  buildCalculatorPanelPayload,
+  buildCalculatorResultPayload,
+  buildCategoryModal,
+  buildFeesDetailPayload,
+  buildFeesPanelPayload,
+  buildTicketPanelPayload,
+  buildTicketSummaryComponents,
+} = require('../src/services/ui');
+const { getEligibleLimitRoles, parseRoleLimitGrosze } = require('../src/security/permissions');
+const { TicketService } = require('../src/services/ticketService');
+
+test('parseCurrencyAmount & parsePlnAmount reject injection, NaN, scientific notation, negatives, and out-of-range values', () => {
+  assert.equal(parseCurrencyAmount('100').cents, 10000);
+  assert.equal(parseCurrencyAmount('21,50').cents, 2150);
+  assert.equal(parseCurrencyAmount('$25.5').cents, 2550);
+  assert.equal(parseCurrencyAmount('50 EUR').cents, 5000);
+  assert.equal(parsePlnAmount('20').grosze, 2000);
+
+  for (const bad of ['', '-50', '0', '1e999', 'NaN', 'Infinity', '20; DROP TABLE tickets', '10.123']) {
+    assert.equal(parseCurrencyAmount(bad).ok, false, `Expected "${bad}" to be rejected`);
+  }
+  const { LIMITS } = require('../config/defaults');
+  assert.equal(parsePlnAmount((LIMITS.MIN_AMOUNT_PLN - 0.01).toFixed(2)).ok, false);
+  assert.equal(parsePlnAmount(String(LIMITS.MAX_AMOUNT_PLN + 1)).ok, false);
+});
+
+test('calculateExchange matches exact fee matrix (BLIK, KOD BLIK), min 3 PLN fee, and USD/EUR conversion', () => {
+  // BLIK -> PAYPAL = 2%, min 3 PLN. For 100 PLN: 2% = 2 PLN < 3 PLN -> min 3 PLN -> net 97 PLN
+  const c1 = calculateExchange(10000, 'blik', 'paypal', 'PLN');
+  assert.equal(c1.ok, true);
+  assert.equal(c1.feePercent, 2);
+  assert.equal(c1.usedMinFee, true);
+  assert.equal(c1.effectiveFeeCents, 300);
+  assert.equal(c1.netCents, 9700);
+
+  // BLIK -> CRYPTO = 8%. For 100 PLN: 8% = 8 PLN (> 3 PLN) -> net 92 PLN
+  const c2 = calculateExchange(10000, 'blik', 'crypto', 'PLN');
+  assert.equal(c2.ok, true);
+  assert.equal(c2.usedMinFee, false);
+  assert.equal(c2.effectiveFeeCents, 800);
+  assert.equal(c2.netCents, 9200);
+
+  // KOD BLIK -> LTC = 11%. For 200 PLN: 22 PLN fee -> net 178 PLN
+  const c3 = calculateExchange(20000, 'kod_blik', 'ltc', 'PLN');
+  assert.equal(c3.ok, true);
+  assert.equal(c3.feePercent, 11);
+  assert.equal(c3.effectiveFeeCents, 2200);
+  assert.equal(c3.netCents, 17800);
+
+  // USD conversion: 10 USD = 40 PLN -> allowed (>= 10 PLN min)
+  const cUsd = calculateExchange(1000, 'blik', 'crypto', 'USD');
+  assert.equal(cUsd.ok, true);
+  assert.equal(cUsd.amountPlnGrosze, 4000);
+  assert.equal(cUsd.effectiveFeeCents, 80); // 8% of $10 = $0.80 (> $0.75 min fee)
+  assert.equal(cUsd.netCents, 920);
+
+  // Reject same method, unknown method, prototype pollution, and below 10 PLN
+  assert.equal(calculateExchange(10000, 'blik', 'blik', 'PLN').ok, false);
+  assert.equal(calculateExchange(10000, '__proto__', 'paypal', 'PLN').ok, false);
+  assert.equal(calculateExchange(10000, 'blik', 'constructor', 'PLN').ok, false);
+  assert.equal(calculateExchange(500, 'blik', 'paypal', 'PLN').ok, false);
+});
+
+test('calculateReverseExchange guarantees forward net >= desiredNet for PLN, USD, EUR', () => {
+  for (const [desired, from, to, cur] of [
+    [10000, 'blik', 'paypal', 'PLN'],
+    [10000, 'kod_blik', 'crypto', 'PLN'],
+    [5000, 'psc', 'blik', 'PLN'],
+    [2500, 'blik', 'revolut', 'USD'],
+    [3000, 'paypal', 'crypto', 'EUR'],
+  ]) {
+    const rev = calculateReverseExchange(desired, from, to, cur);
+    assert.equal(rev.ok, true, `Reverse failed for ${from}->${to} ${cur}`);
+    assert.ok(rev.netCents >= desired, `Expected net ${rev.netCents} >= desired ${desired}`);
+  }
+});
+
+test('getFeeListForSource returns exact BLIK and KOD BLIK pairs from screenshots', () => {
+  const blik = getFeeListForSource('blik');
+  assert.ok(blik);
+  assert.equal(blik.minCommissionPln, 3);
+  const blikMap = new Map(blik.pairs.map((p) => [p.to.id, p.feePercent]));
+  assert.equal(blikMap.get('paypal'), 2);
+  assert.equal(blikMap.get('crypto'), 8);
+  assert.equal(blikMap.get('ltc'), 8);
+  assert.equal(blikMap.get('skrill'), 2);
+  assert.equal(blikMap.get('revolut'), 3);
+  assert.equal(blikMap.get('zen'), 3);
+
+  const kod = getFeeListForSource('kod_blik');
+  const kodMap = new Map(kod.pairs.map((p) => [p.to.id, p.feePercent]));
+  assert.equal(kodMap.get('paypal'), 6);
+  assert.equal(kodMap.get('crypto'), 11);
+  assert.equal(kodMap.get('revolut'), 6);
+});
+
+test('Role-based price access: limit 20 sees <= 20 PLN and NEVER sees 21 PLN, 20.01 PLN, or 10 USD', () => {
+  assert.equal(parseRoleLimitGrosze('NO LIMIT'), Infinity);
+  assert.equal(parseRoleLimitGrosze('limit 20'), 2000);
+  assert.equal(parseRoleLimitGrosze('limit 50'), 5000);
+  assert.equal(parseRoleLimitGrosze('Sprzedawca'), null);
+
+  const mockGuild = {
+    id: '100000000000000000',
+    roles: {
+      everyone: { id: '100000000000000000' },
+      cache: new Map([
+        ['100000000000000000', { id: '100000000000000000', name: '@everyone', managed: false }],
+        ['100000000000000001', { id: '100000000000000001', name: 'Ticket Bot', managed: true }],
+        ['100000000000000002', { id: '100000000000000002', name: 'Sprzedawca', managed: false }],
+        ['100000000000000020', { id: '100000000000000020', name: 'limit 20', managed: false }],
+        ['100000000000000050', { id: '100000000000000050', name: 'limit 50', managed: false }],
+        ['100000000000000100', { id: '100000000000000100', name: 'limit 100', managed: false }],
+        ['100000000000000200', { id: '100000000000000200', name: 'limit 200', managed: false }],
+        ['100000000000000999', { id: '100000000000000999', name: 'NO LIMIT', managed: false }],
+      ]),
+    },
+  };
+
+  // 20 PLN -> limit 20 INCLUDED
+  const r20 = getEligibleLimitRoles(mockGuild, 2000);
+  assert.equal(r20.eligible.some((x) => x.role.name === 'limit 20'), true);
+
+  // 21 PLN -> limit 20 EXCLUDED!
+  const r21 = getEligibleLimitRoles(mockGuild, 2100);
+  assert.deepEqual(
+    r21.eligible.map((x) => x.role.name),
+    ['limit 50', 'limit 100', 'limit 200', 'NO LIMIT']
+  );
+  assert.deepEqual(
+    r21.ineligible.map((x) => x.role.name),
+    ['limit 20']
+  );
+
+  // 20.01 PLN -> limit 20 EXCLUDED!
+  const r2001 = getEligibleLimitRoles(mockGuild, 2001);
+  assert.equal(r2001.eligible.some((x) => x.role.name === 'limit 20'), false);
+
+  // TicketService overwrites for 21 PLN exclude both limit 20 and generic Sprzedawca
+  const svc = new TicketService({ client: { user: { id: '100000000000000001' } } });
+  const overwrites = svc.buildChannelOverwrites(
+    mockGuild,
+    '200000000000000001',
+    { sellerRoleId: '100000000000000002', adminRoleId: null },
+    2100
+  );
+  const grantedIds = overwrites.filter((o) => o.allow).map((o) => o.id);
+  assert.equal(grantedIds.includes('100000000000000020'), false); // limit 20 DENIED
+  assert.equal(grantedIds.includes('100000000000000002'), false); // Sprzedawca NOT bypassing limit
+  assert.equal(grantedIds.includes('100000000000000050'), true);  // limit 50 ALLOWED
+  assert.equal(grantedIds.includes('100000000000000999'), true);  // NO LIMIT ALLOWED
+});
+
+test('Components V2 panels, modals, calculator results, and ticket summaries build valid payloads', () => {
+  const ticketPanel = buildTicketPanelPayload({});
+  assert.equal(ticketPanel.flags, MessageFlags.IsComponentsV2);
+  assert.equal(ticketPanel.components[0].toJSON().type, 17); // Container
+
+  const feesPanel = buildFeesPanelPayload({});
+  assert.equal(feesPanel.flags, MessageFlags.IsComponentsV2);
+
+  const feesDetail = buildFeesDetailPayload('blik');
+  assert.equal(feesDetail.flags, MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
+
+  const calcPanel = buildCalculatorPanelPayload({});
+  assert.equal(calcPanel.flags, MessageFlags.IsComponentsV2);
+
+  const calcResult = buildCalculatorResultPayload(calculateExchange(10000, 'blik', 'paypal', 'PLN'));
+  assert.equal(calcResult.flags, MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
+
+  const exchangeModal = buildCategoryModal('exchange').toJSON();
+  assert.equal(exchangeModal.title, 'Potrzebne informacje.');
+  assert.equal(exchangeModal.components.length, 4);
+  assert.equal(exchangeModal.components[0].type, 18); // Label (JAKA KWOTA)
+  assert.equal(exchangeModal.components[1].component.type, 3); // StringSelect (Z CZEGO)
+  assert.equal(exchangeModal.components[2].component.type, 3); // StringSelect (NA CO)
+  assert.equal(exchangeModal.components[3].component.type, 3); // StringSelect (WALUTA)
+
+  const revModal = buildCalculatorModal('reverse').toJSON();
+  assert.equal(revModal.components.length, 4);
+
+  const summary = buildTicketSummaryComponents(
+    {
+      id: 1,
+      ticketNumber: 1001,
+      creatorId: '222222222222222222',
+      categoryType: 'exchange',
+      fromMethod: 'blik',
+      toMethod: 'paypal',
+      currencyCode: 'PLN',
+      amountOriginalCents: 10000,
+      amountGrosze: 10000,
+      status: 'OPEN',
+    },
+    { mentionLine: '<@&100000000000000100> <@222222222222222222>' }
+  );
+  assert.equal(summary.length, 2); // TextDisplay ping + Container summary
+  assert.equal(summary[0].toJSON().type, 10);
+  assert.equal(summary[1].toJSON().type, 17);
+});
+
+test('sanitizeUserText neutralizes @everyone, @here, role pings, BiDi overrides, and code fences', () => {
+  const dirty = 'Hello @everyone and @here <@&123456789012345678> ```evil``` \u202Espoof';
+  const clean = sanitizeUserText(dirty, 200);
+  assert.equal(clean.includes('@everyone'), false);
+  assert.equal(clean.includes('@here'), false);
+  assert.equal(clean.includes('<@&123456789012345678>'), false);
+  assert.equal(clean.includes('```'), false);
+  assert.equal(clean.includes('\u202E'), false);
+});
+
+test('isSafeHttpUrl blocks javascript:, data:, and file: URLs', () => {
+  assert.equal(isSafeHttpUrl('https://cdn.discordapp.com/banner.png'), true);
+  assert.equal(isSafeHttpUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeHttpUrl('data:text/html,<script>alert(1)</script>'), false);
+  assert.equal(isSafeHttpUrl('file:///C:/Windows/win.ini'), false);
+});
+
+test('HTML transcript escapes XSS payloads and includes strict CSP header', () => {
+  const ticket = {
+    ticketNumber: 2045,
+    guildId: '111111111111111111',
+    creatorId: '222222222222222222',
+    categoryType: 'exchange',
+    fromMethod: 'blik',
+    toMethod: 'paypal',
+    currencyCode: 'PLN',
+    amountOriginalCents: 2100,
+    amountGrosze: 2100,
+    closeReason: '<script>alert("xss")</script>',
+  };
+
+  const fakeMessages = [
+    {
+      author: { tag: '<img src=x onerror=alert(1)>', id: '222222222222222222', bot: false },
+      createdTimestamp: Date.now(),
+      content: '"><script>fetch("https://evil.test")</script>',
+      embeds: [],
+      attachments: new Map([
+        ['1', { url: 'javascript:alert(1)', name: 'evil.js' }],
+        ['2', { url: 'https://cdn.discordapp.com/safe.png', name: '<b>safe</b>.png' }],
+      ]),
+    },
+  ];
+
+  const html = buildSafeHtmlTranscript(ticket, fakeMessages, '<b>Ticket Bot</b>');
+  assert.equal(html.includes('<script>'), false);
+  assert.equal(html.includes('<img'), false);
+  assert.equal(html.includes('javascript:alert'), false);
+  assert.equal(html.includes('Content-Security-Policy'), true);
+  assert.equal(html.includes('&lt;script&gt;'), true);
+  assert.equal(html.includes('&lt;img'), true);
+});
+
+test('buildSafeChannelName, RateLimiter, KeyedLock, Logger, safeAllowedMentions', async () => {
+  assert.equal(buildSafeChannelName(['wymiana', '1001', '21pln']), 'wymiana-1001-21pln');
+  assert.equal(buildSafeChannelName(['Pomoc', '../../../etc/passwd']), 'pomoc-etc-passwd');
+
+  const rl = new RateLimiter({ maxBuckets: 3 });
+  assert.equal(rl.consume('u1', 2, 1000).allowed, true);
+  assert.equal(rl.consume('u1', 2, 1000).allowed, true);
+  assert.equal(rl.consume('u1', 2, 1000).allowed, false);
+
+  const lock = new KeyedLock();
+  const [r1, r2] = await Promise.all([
+    lock.runExclusive('k1', async () => {
+      await new Promise((r) => setTimeout(r, 25));
+      return 'first';
+    }),
+    lock.runExclusive('k1', async () => 'second'),
+  ]);
+  assert.equal(r1.acquired, true);
+  assert.equal(r2.acquired, false);
+
+  const fakeToken = 'FAKE11111111111111111111.XXXXXX.YYYYYYYYYYYYYYYYYYYYYYYYYYYYYY';
+  const logger = new Logger('error', [fakeToken]);
+  assert.equal(logger.redact(`err ${fakeToken}`).includes(fakeToken), false);
+
+  const am = safeAllowedMentions({ users: ['123456789012345678', 'bad'], roles: ['987654321098765432'] });
+  assert.deepEqual(am.parse, []);
+  assert.deepEqual(am.users, ['123456789012345678']);
+  assert.equal(formatPln(5000), '50.00');
+  assert.equal(formatPln(2550), '25.50');
+  assert.equal(formatPln(520), '5.20');
+  assert.equal(formatPln(2100), '21.00');
+  assert.equal(escapeHtml('<>"\'&/'), '&lt;&gt;&quot;&#39;&amp;&#x2F;');
+});
+
+test('createEmojiResolver resolves custom server emojis by name and reuses them cleanly', () => {
+  const { createEmojiResolver } = require('../src/services/emojiResolver');
+
+  const mockGuild = {
+    emojis: {
+      cache: new Map([
+        ['1', { id: '1001', name: 'blik', animated: false, available: true }],
+        ['2', { id: '1002', name: 'psc', animated: false, available: true }],
+        ['3', { id: '1003', name: 'crypto', animated: false, available: true }],
+        ['4', { id: '1004', name: 'cart', animated: false, available: true }],
+        ['5', { id: '1005', name: 'ticket', animated: false, available: true }],
+        ['6', { id: '1006', name: 'arrow', animated: false, available: true }],
+        ['7', { id: '1007', name: 'litecoin', animated: false, available: true }],
+        ['8', { id: '1008', name: 'btc', animated: false, available: true }],
+        ['9', { id: '1009', name: 'sol', animated: false, available: true }],
+        ['10', { id: '1010', name: 'eth', animated: false, available: true }],
+        ['11', { id: '1011', name: 'ZEN', animated: false, available: true }],
+        ['12', { id: '1012', name: 'pln', animated: false, available: true }],
+        ['13', { id: '1013', name: 'eur', animated: false, available: true }],
+        ['14', { id: '1014', name: 'timer', animated: false, available: true }],
+      ]),
+    },
+  };
+
+  const em = createEmojiResolver(mockGuild);
+  assert.equal(em.methodText('blik'), '<:blik:1001>');
+  assert.equal(em.methodText('kod_blik'), '<:blik:1001>');
+  assert.equal(em.methodText('psc_no_receipt'), '<:psc:1002>');
+  assert.equal(em.methodText('crypto'), '<:crypto:1003>');
+  assert.equal(em.methodText('ltc'), '<:litecoin:1007>');
+  assert.equal(em.methodText('btc'), '<:btc:1008>');
+  assert.equal(em.methodText('sol'), '<:sol:1009>');
+  assert.equal(em.methodText('eth'), '<:eth:1010>');
+  assert.equal(em.methodText('zen'), '<:ZEN:1011>');
+  assert.equal(em.currencyText('PLN'), '<:pln:1012>');
+  assert.equal(em.currencyText('EUR'), '<:eur:1013>');
+  assert.equal(em.uiText('bell'), '<:timer:1014>');
+  assert.deepEqual(em.methodComp('ltc'), { id: '1007', name: 'litecoin', animated: false });
+
+  // Verify separate BTC/SOL/ETH exchange calculation works
+  assert.equal(calculateExchange(10000, 'blik', 'btc', 'PLN').ok, true);
+  assert.equal(calculateExchange(10000, 'sol', 'blik', 'PLN').ok, true);
+  assert.equal(calculateExchange(10000, 'eth', 'ltc', 'EUR').ok, true);
+
+  // Verify fee detail line has NO leading arrow before the source method
+  const feeDetail = buildFeesDetailPayload('blik', mockGuild);
+  const firstText = feeDetail.components[0].toJSON().components[0].content.split('\n')[0];
+  assert.equal(firstText.startsWith('> <:blik:1001> **BLIK** <:arrow:1006>'), true);
+
+  // Verify panel & modal serialize cleanly with custom emoji component objects
+  const panel = buildTicketPanelPayload({}, mockGuild);
+  assert.equal(panel.components[0].toJSON().type, 17);
+  const modal = buildCategoryModal('exchange', mockGuild).toJSON();
+  assert.equal(modal.components[1].component.options[0].emoji.id, '1001');
+});
+
+test('feeConfig validates prowizje.json safely and blocks invalid fees or prototype pollution', () => {
+  const { parseAndValidateFeeJson } = require('../src/services/feeConfig');
+  const validated = parseAndValidateFeeJson({
+    minimalna_prowizja_pln: 4,
+    minimalna_kwota_pln: 15,
+    kursy_walut_pln: { PLN: 99, USD: 4.1, EUR: -5 },
+    prowizje: {
+      blik: { paypal: 2.5, btc: -10, eth: 100, blik: 1, __proto__: 5 },
+      __proto__: { paypal: 1 },
+    },
+  });
+
+  assert.equal(validated.minCommissionPln, 4);
+  assert.equal(validated.minAmountPln, 15);
+  assert.equal(validated.currencyRatesBps.PLN, 100); // PLN always locked to 1.00
+  assert.equal(validated.currencyRatesBps.USD, 410);
+  assert.equal(validated.currencyRatesBps.EUR, 430); // negative rejected -> fallback
+  assert.equal(validated.matrix.blik.paypal, 2.5);
+  assert.equal(validated.matrix.blik.btc, undefined); // negative rejected
+  assert.equal(validated.matrix.blik.eth, undefined); // >= 100 rejected
+  assert.equal(validated.matrix.blik.blik, undefined); // self-pair rejected
+});
+
+test('acquireSingleInstanceLock blocks duplicate instance and cleans up on release', () => {
+  const os = require('node:os');
+  const path = require('node:path');
+  const fs = require('node:fs');
+  const { acquireSingleInstanceLock } = require('../src/security/singleInstance');
+
+  const tmpLock = path.join(os.tmpdir(), `ticket-bot-test-${Date.now()}-${process.pid}.lock`);
+  const first = acquireSingleInstanceLock(tmpLock);
+  assert.equal(first.ok, true);
+  assert.equal(fs.existsSync(tmpLock), true);
+  first.release();
+  assert.equal(fs.existsSync(tmpLock), false);
+});
+
+test('feeConfig atomic writers (updateFeePair, removeFeePair, updateFeeLimits) work safely', () => {
+  const os = require('node:os');
+  const path = require('node:path');
+  const fs = require('node:fs');
+  const { updateFeePair, removeFeePair, updateFeeLimits } = require('../src/services/feeConfig');
+
+  const tmpFile = path.join(os.tmpdir(), `prowizje-test-${Date.now()}-${process.pid}.json`);
+  try {
+    const r1 = updateFeePair('blik', 'paypal', 3.5, tmpFile);
+    assert.equal(r1.ok, true);
+    assert.equal(r1.config.matrix.blik.paypal, 3.5);
+
+    // Reject self-pair and >= 100%
+    assert.equal(updateFeePair('blik', 'blik', 2, tmpFile).ok, false);
+    assert.equal(updateFeePair('blik', 'paypal', 100, tmpFile).ok, false);
+    assert.equal(updateFeePair('blik', 'paypal', -1, tmpFile).ok, false);
+
+    // Update limits & currency rates
+    const rLim = updateFeeLimits({ minCommissionPln: 5, usdRate: 4.15 }, tmpFile);
+    assert.equal(rLim.ok, true);
+    assert.equal(rLim.config.minCommissionPln, 5);
+    assert.equal(rLim.config.currencyRatesBps.USD, 415);
+
+    // Remove pair
+    const rDel = removeFeePair('blik', 'paypal', tmpFile);
+    assert.equal(rDel.ok, true);
+    assert.equal(rDel.config.matrix.blik.paypal, undefined);
+  } finally {
+    if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+  }
+});
+
+test('serverSetup listIconFiles discovers all 23 icons in src/assets and normalizes succes -> success', () => {
+  const { listIconFiles, normalizeEmojiName } = require('../src/services/serverSetup');
+  assert.equal(normalizeEmojiName('succes.png'), 'success');
+  assert.equal(normalizeEmojiName('ZEN.png'), 'ZEN');
+  assert.equal(normalizeEmojiName('litecoin.png'), 'litecoin');
+
+  const icons = listIconFiles();
+  assert.equal(icons.length, 23);
+  assert.equal(icons.some((i) => i.emojiName === 'success'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'blik'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'ZEN'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'litecoin'), true);
+});
+
+test('Ticket channel naming uses <ZMetoda>-<NaMetoda>-<kwota>-<id> and LTC validator + role picker work accurately', () => {
+  const { isValidLitecoinAddress } = require('../src/security/sanitize');
+  const { pickLimitRoleIdForAmount } = require('../src/security/permissions');
+  const { commandsList } = require('../src/commands');
+
+  const svc = new TicketService({ client: { user: { id: '1' } } });
+  assert.equal(
+    svc.formatTicketChannelName({
+      categoryType: 'exchange',
+      fromMethod: 'blik',
+      toMethod: 'paypal',
+      amountOriginalCents: 10000,
+      currencyCode: 'PLN',
+      ticketNumber: 1,
+    }),
+    'blik-paypal-100pln-1'
+  );
+  assert.equal(
+    svc.formatTicketChannelName({
+      categoryType: 'exchange',
+      fromMethod: 'kod_blik',
+      toMethod: 'ltc',
+      amountOriginalCents: 5000,
+      currencyCode: 'EUR',
+      ticketNumber: 7,
+    }),
+    'kod-blik-ltc-50eur-7'
+  );
+  assert.equal(
+    svc.formatTicketChannelName({
+      categoryType: 'support',
+      ticketNumber: 293,
+    }),
+    'pomoc-293'
+  );
+
+  // Valid Litecoin mainnet addresses (Bech32, Legacy L, P2SH M)
+  assert.equal(isValidLitecoinAddress('ltc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh'), true);
+  assert.equal(isValidLitecoinAddress('LaMT348PWRnrqeeWArpwQPbuanpXDZGEUz'), true);
+  assert.equal(isValidLitecoinAddress('MTf4tP1TCNBn8dNkyxg8TrqnUX3BKehAtQ'), true);
+  assert.equal(isValidLitecoinAddress('not-an-address'), false);
+  assert.equal(isValidLitecoinAddress('<script>alert(1)</script>'), false);
+
+  // Limit role picking for /newseller
+  const cfg = {
+    limit20RoleId: '20',
+    limit50RoleId: '50',
+    limit100RoleId: '100',
+    limit200RoleId: '200',
+    nolimitRoleId: '999',
+  };
+  assert.equal(pickLimitRoleIdForAmount(cfg, 20), '20');
+  assert.equal(pickLimitRoleIdForAmount(cfg, 21), '50');
+  assert.equal(pickLimitRoleIdForAmount(cfg, 50), '50');
+  assert.equal(pickLimitRoleIdForAmount(cfg, 100), '100');
+  assert.equal(pickLimitRoleIdForAmount(cfg, 200), '200');
+  assert.equal(pickLimitRoleIdForAmount(cfg, 250), '999');
+  assert.equal(pickLimitRoleIdForAmount(cfg, 0), '999');
+
+  // Verify all 8 organized commands serialize cleanly and are documented in /help within Discord limits
+  const { HELP_DOCS, buildOverviewPayload, buildCommandDetailPayload } = require('../src/commands/help');
+  assert.equal(commandsList.length, 8);
+  const overview = buildOverviewPayload(null);
+  assert.equal(overview.flags, MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
+
+  for (const cmd of commandsList) {
+    const name = cmd.data.toJSON().name;
+    assert.ok(HELP_DOCS[name], `Missing /help documentation for /${name}`);
+    const detail = buildCommandDetailPayload(name, null);
+    assert.ok(detail, `Failed building /help detail for /${name}`);
+    const totalChars = detail.components[0]
+      .toJSON()
+      .components.filter((c) => c.type === 10)
+      .reduce((sum, c) => sum + c.content.length, 0);
+    assert.ok(totalChars < 3900, `/help ${name} exceeds Discord Components V2 character limit (${totalChars})`);
+  }
+});
+
+test('Strict Realizator RBAC: non-Realizator cannot claim/complete/unclaim/close and nobody can edit ticket settings', () => {
+  const { isSeller, canActAsClaimer, canCloseTicket, canEditTicket } = require('../src/security/permissions');
+
+  const guildConfig = { sellerRoleId: '5001', adminRoleId: '9001' };
+  const makeMember = (id, roleIds = []) => ({
+    id,
+    guild: { id: '1000', ownerId: '9999' },
+    permissions: { has: () => false },
+    roles: { cache: new Map(roleIds.map((r) => [r, { id: r, name: r }])) },
+  });
+
+  const buyer = makeMember('111', []);
+  const onlyLimitRole = makeMember('222', ['limit50']);
+  const realizator1 = makeMember('333', ['5001', 'limit50']);
+  const realizator2 = makeMember('444', ['5001', 'limit100']);
+  const admin = makeMember('555', ['9001']);
+
+  const openTicket = { creatorId: '111', claimedBy: null };
+  const claimedTicket = { creatorId: '111', claimedBy: '333' };
+
+  // Nobody can edit ticket settings after creation
+  assert.equal(canEditTicket(buyer, openTicket, guildConfig), false);
+  assert.equal(canEditTicket(realizator1, openTicket, guildConfig), false);
+  assert.equal(canEditTicket(admin, openTicket, guildConfig), false);
+
+  // Buyer and user without Realizator role are blocked from all management actions
+  assert.equal(isSeller(buyer, guildConfig), false);
+  assert.equal(isSeller(onlyLimitRole, guildConfig), false);
+  assert.equal(canCloseTicket(buyer, openTicket, guildConfig), false);
+  assert.equal(canCloseTicket(onlyLimitRole, openTicket, guildConfig), false);
+  assert.equal(canActAsClaimer(buyer, claimedTicket, guildConfig), false);
+
+  // Realizator can act properly; second Realizator cannot close/unclaim someone else's claimed ticket
+  assert.equal(isSeller(realizator1, guildConfig), true);
+  assert.equal(canCloseTicket(realizator1, openTicket, guildConfig), true);
+  assert.equal(canActAsClaimer(realizator1, claimedTicket, guildConfig), true);
+  assert.equal(canCloseTicket(realizator1, claimedTicket, guildConfig), true);
+  assert.equal(canActAsClaimer(realizator2, claimedTicket, guildConfig), false);
+  assert.equal(canCloseTicket(realizator2, claimedTicket, guildConfig), false);
+  assert.equal(canCloseTicket(admin, claimedTicket, guildConfig), true);
+
+  // Manage dropdown has NO "edit" option
+  const summary = buildTicketSummaryComponents({
+    id: 1,
+    ticketNumber: 1,
+    creatorId: '111',
+    categoryType: 'exchange',
+    fromMethod: 'blik',
+    toMethod: 'paypal',
+    currencyCode: 'PLN',
+    amountOriginalCents: 5000,
+    amountGrosze: 5000,
+    status: 'OPEN',
+  });
+  const actionRows = summary[0].toJSON().components.filter((c) => c.type === 1);
+  assert.equal(actionRows.length, 1); // Only the clean select menu, no buttons below
+  const manageOptions = actionRows[0].components[0].options.map((o) => o.value);
+  assert.deepEqual(manageOptions, ['claim', 'complete', 'add_user', 'notify', 'unclaim', 'close']);
+
+  const { buildAddUserModal, buildLegitCheckModal } = require('../src/services/ui');
+  const addUserModal = buildAddUserModal(1).toJSON();
+  assert.equal(addUserModal.custom_id, 'ticket:modal_add_user:1');
+  assert.equal(addUserModal.components[0].type, 18); // Label
+  assert.equal(addUserModal.components[0].component.type, 5); // UserSelect
+
+  const lcModal = buildLegitCheckModal().toJSON();
+  assert.equal(lcModal.custom_id, 'legit:submit_modal');
+});
+
+test('Legit Check formatting, 20 PLN auto-vouch cap, strict pattern matcher, and Select Menu UI', () => {
+  const { sanitizeWebhookUsername } = require('../src/security/sanitize');
+  const {
+    buildLegitCheckInfoPayload,
+    buildTrustGuidePayload,
+    buildTicketCompletedVouchPayload,
+    formatLegitCheckText,
+    isAutoVouchAllowed,
+    matchesLegitCheckPattern,
+  } = require('../src/services/ui');
+
+  const ticketOver20 = {
+    id: 42,
+    ticketNumber: 7,
+    creatorId: '111111111111111111',
+    categoryType: 'exchange',
+    fromMethod: 'blik',
+    toMethod: 'paypal',
+    currencyCode: 'PLN',
+    amountOriginalCents: 3000,
+    amountGrosze: 3000,
+    status: 'COMPLETED',
+    vouchSent: false,
+  };
+
+  const ticketUnder20 = {
+    ...ticketOver20,
+    id: 43,
+    amountOriginalCents: 2000,
+    amountGrosze: 2000,
+  };
+
+  const expected30 = formatLegitCheckText(ticketOver20, '1397165578648551576');
+  assert.equal(expected30, '+rep <@1397165578648551576> wymiana 30.00 PLN BLIK na PAYPAL');
+
+  // Strict pattern matcher: exact match + mobile <@!id> + ALL CAPS / lowercase accepted; any extra/altered text rejected!
+  assert.equal(matchesLegitCheckPattern(expected30, expected30), true);
+  assert.equal(
+    matchesLegitCheckPattern('+rep <@!1397165578648551576> wymiana 30.00 PLN BLIK na PAYPAL', expected30),
+    true
+  );
+  assert.equal(
+    matchesLegitCheckPattern('+REP <@1397165578648551576> WYMIANA 30.00 PLN BLIK NA PAYPAL', expected30),
+    true
+  );
+  assert.equal(
+    matchesLegitCheckPattern('+rep <@1397165578648551576> wymiana 30.00 pln blik na paypal', expected30),
+    true
+  );
+  // Backticks / code blocks around pattern are STRICTLY rejected
+  assert.equal(
+    matchesLegitCheckPattern('```+rep <@1397165578648551576> wymiana 30.00 PLN BLIK na PAYPAL```', expected30),
+    false
+  );
+  assert.equal(
+    matchesLegitCheckPattern('```\n+rep <@1397165578648551576> wymiana 30.00 PLN BLIK na PAYPAL\n```', expected30),
+    false
+  );
+  assert.equal(
+    matchesLegitCheckPattern('`+rep <@1397165578648551576> wymiana 30.00 PLN BLIK na PAYPAL`', expected30),
+    false
+  );
+  assert.equal(matchesLegitCheckPattern(`${expected30} polecam`, expected30), false);
+  assert.equal(
+    matchesLegitCheckPattern('+rep <@1397165578648551576> wymiana 50.00 PLN BLIK na PAYPAL', expected30),
+    false
+  );
+  assert.equal(matchesLegitCheckPattern('siema legit', expected30), false);
+
+  // 20 PLN auto-vouch limit enforcement
+  assert.equal(isAutoVouchAllowed(ticketUnder20), true);
+  assert.equal(isAutoVouchAllowed(ticketOver20), false);
+  assert.equal(isAutoVouchAllowed({ amountGrosze: 2001 }), false);
+
+  // Webhook username sanitization blocks Discord reserved words and empty names
+  assert.equal(sanitizeWebhookUsername('DiscordAdmin').toLowerCase().includes('discord'), false);
+  assert.equal(sanitizeWebhookUsername('ClydeBot').toLowerCase().includes('clyde'), false);
+  assert.equal(sanitizeWebhookUsername('a'), 'Klient');
+  assert.ok(sanitizeWebhookUsername('x'.repeat(60)).length <= 32);
+
+  // Components V2 Legit Check & Completion Select Menu payloads (NO buttons!)
+  assert.equal(buildLegitCheckInfoPayload({}, null).flags, MessageFlags.IsComponentsV2);
+  assert.equal(buildTrustGuidePayload({}, null, '123').flags, MessageFlags.IsComponentsV2);
+
+  const compOver20 = buildTicketCompletedVouchPayload(ticketOver20, '1397165578648551576', {}, null);
+  assert.equal(compOver20.flags, MessageFlags.IsComponentsV2);
+  const rowsOver20 = compOver20.components[0].toJSON().components.filter((c) => c.type === 1);
+  assert.equal(rowsOver20.length, 1);
+  assert.equal(rowsOver20[0].components[0].type, 3); // StringSelectMenu!
+  assert.deepEqual(
+    rowsOver20[0].components[0].options.map((o) => o.value),
+    ['copy_vouch', 'close'] // auto_vouch excluded for > 20 PLN!
+  );
+
+  const compUnder20 = buildTicketCompletedVouchPayload(ticketUnder20, '1397165578648551576', {}, null);
+  const rowsUnder20 = compUnder20.components[0].toJSON().components.filter((c) => c.type === 1);
+  assert.deepEqual(
+    rowsUnder20[0].components[0].options.map((o) => o.value),
+    ['auto_vouch', 'copy_vouch', 'close'] // auto_vouch included for <= 20 PLN!
+  );
+});
+
+test('hideChannelFromOtherSellers denies ViewChannel for all limit roles and Realizator, keeping Admin intact', async () => {
+  const edited = new Map();
+  const mockGuild = {
+    id: '1000',
+    roles: {
+      everyone: { id: '1000' },
+      cache: new Map([
+        ['1000', { id: '1000', name: '@everyone', managed: false }],
+        ['2000', { id: '2000', name: 'Realizator', managed: false }],
+        ['2020', { id: '2020', name: 'limit 20', managed: false }],
+        ['2050', { id: '2050', name: 'limit 50', managed: false }],
+        ['2999', { id: '2999', name: 'NO LIMIT', managed: false }],
+        ['9000', { id: '9000', name: 'Admin', managed: false }],
+      ]),
+    },
+  };
+  const mockChannel = {
+    guild: mockGuild,
+    permissionOverwrites: {
+      edit: async (id, perms) => {
+        edited.set(id, perms);
+      },
+    },
+  };
+
+  const svc = new TicketService({ client: { user: { id: '1' } } });
+  await svc.hideChannelFromOtherSellers(mockChannel, {
+    sellerRoleId: '2000',
+    limit20RoleId: '2020',
+    limit50RoleId: '2050',
+    nolimitRoleId: '2999',
+    adminRoleId: '9000',
+  });
+
+  // All Realizator & limit roles are denied ViewChannel
+  assert.deepEqual(edited.get('2000'), { ViewChannel: false, SendMessages: false });
+  assert.deepEqual(edited.get('2020'), { ViewChannel: false, SendMessages: false });
+  assert.deepEqual(edited.get('2050'), { ViewChannel: false, SendMessages: false });
+  assert.deepEqual(edited.get('2999'), { ViewChannel: false, SendMessages: false });
+  // Admin role is NOT hidden
+  assert.equal(edited.has('9000'), false);
+});

@@ -1,0 +1,911 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const {
+  ActionRowBuilder,
+  AttachmentBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ContainerBuilder,
+  EmbedBuilder,
+  LabelBuilder,
+  MediaGalleryBuilder,
+  MediaGalleryItemBuilder,
+  MessageFlags,
+  ModalBuilder,
+  SeparatorBuilder,
+  SeparatorSpacingSize,
+  StringSelectMenuBuilder,
+  StringSelectMenuOptionBuilder,
+  TextDisplayBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  UserSelectMenuBuilder,
+} = require('discord.js');
+const {
+  BRAND,
+  CATEGORY_MAP,
+  COLORS,
+  CURRENCIES,
+  CURRENCY_MAP,
+  FROM_METHODS,
+  LIMITS,
+  METHOD_MAP,
+  TICKET_CATEGORIES,
+  TO_METHODS,
+} = require('../../config/defaults');
+const { calculateExchange, getFeeListForSource } = require('./calculator');
+const { createEmojiResolver } = require('./emojiResolver');
+const {
+  formatAmount2,
+  formatPln,
+  isSafeHttpUrl,
+  sanitizeInlineCode,
+  sanitizeUserText,
+} = require('../security/sanitize');
+
+const DEFAULT_BANNER_PATH = path.resolve(__dirname, '..', '..', 'assets', 'ticket-banner.jpg');
+const DEFAULT_AVATAR_PATH = path.resolve(__dirname, '..', '..', 'assets', 'bot-avatar.jpg');
+
+function resolveBannerMedia(guildConfig) {
+  const files = [];
+  let url = null;
+  if (guildConfig?.panelBannerUrl && isSafeHttpUrl(guildConfig.panelBannerUrl)) {
+    url = guildConfig.panelBannerUrl;
+  } else if (fs.existsSync(DEFAULT_BANNER_PATH)) {
+    files.push(new AttachmentBuilder(DEFAULT_BANNER_PATH, { name: 'ticket-banner.jpg' }));
+    url = 'attachment://ticket-banner.jpg';
+  }
+  return { url, files };
+}
+
+function smallDivider() {
+  return new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small);
+}
+
+/**
+ * 1) Panel "Stwórz Ticket" (Components V2 Container + customowe ikony serwera).
+ */
+function buildTicketPanelPayload(guildConfig, guild = null) {
+  const em = createEmojiResolver(guild);
+  const { url, files } = resolveBannerMedia(guildConfig);
+
+  const selectMenu = new StringSelectMenuBuilder()
+    .setCustomId('ticket:panel_select')
+    .setPlaceholder('Nie wybrano żadnej opcji.')
+    .setMinValues(1)
+    .setMaxValues(1)
+    .addOptions(
+      TICKET_CATEGORIES.map((cat) =>
+        new StringSelectMenuOptionBuilder()
+          .setLabel(cat.label)
+          .setValue(cat.id)
+          .setEmoji(cat.id === 'exchange' ? em.uiComp('cart') : em.uiComp('shield'))
+      )
+    );
+
+  const container = new ContainerBuilder()
+    .setAccentColor(COLORS.BRAND_PURPLE)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('ticket')} **Chcesz wymienić swoją kaskę** lub **potrzebujesz pomocy** od administracji? Bądź **cokolwiek innego?**`
+      ),
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('info')} **Wybierz** kategorię z **listy poniżej**, a my się **tym zajmiemy.**`
+      )
+    )
+    .addSeparatorComponents(smallDivider());
+
+  if (url) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(url))
+    );
+  }
+
+  container
+    .addActionRowComponents(new ActionRowBuilder().addComponents(selectMenu))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+    );
+
+  return {
+    components: [container],
+    files,
+    flags: MessageFlags.IsComponentsV2,
+  };
+}
+
+/**
+ * 2) Panel "Lista Prowizji" (Components V2 Container + customowe ikony serwera).
+ */
+function buildFeesPanelPayload(guildConfig, guild = null) {
+  const em = createEmojiResolver(guild);
+  const { url, files } = resolveBannerMedia(guildConfig);
+
+  const selectMenu = new StringSelectMenuBuilder()
+    .setCustomId('exchange:fees_select')
+    .setPlaceholder('Nie wybrano żadnej opcji.')
+    .setMinValues(1)
+    .setMaxValues(1)
+    .addOptions(
+      FROM_METHODS.map((m) =>
+        new StringSelectMenuOptionBuilder()
+          .setLabel(m.label)
+          .setDescription(m.description)
+          .setValue(m.id)
+          .setEmoji(em.methodComp(m.id, m.emoji))
+      )
+    );
+
+  const container = new ContainerBuilder()
+    .setAccentColor(COLORS.BRAND_PURPLE)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('cart')} **Ciekawy naszych prowizji?** A może chcesz **po prostu dowiedzieć się, kto ma najlepsze prowizje** na rynku **exchange**?`
+      ),
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('info')} **Wybierz** typ **wymiany**, jakim jesteś **zainteresowany**, aby dowiedzieć się **więcej**.`
+      )
+    )
+    .addSeparatorComponents(smallDivider());
+
+  if (url) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(url))
+    );
+  }
+
+  container
+    .addActionRowComponents(new ActionRowBuilder().addComponents(selectMenu))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+    );
+
+  return {
+    components: [container],
+    files,
+    flags: MessageFlags.IsComponentsV2,
+  };
+}
+
+/**
+ * 2b) Efemeryczna odpowiedź po wybraniu metody w Liście Prowizji.
+ */
+function buildFeesDetailPayload(fromId, guild = null) {
+  const data = getFeeListForSource(fromId);
+  if (!data) return null;
+
+  const em = createEmojiResolver(guild);
+  const arrow = em.uiText('arrow');
+
+  const lines = data.pairs.map(({ from, to, feePercent }) => {
+    const fromIcon = em.methodText(from.id, from.emoji);
+    const toIcon = em.methodText(to.id, to.emoji);
+    return `> ${fromIcon} **${from.label}** ${arrow} ${toIcon} **${to.label}** — prowizja wynosi: **${feePercent}%**`;
+  });
+
+  const container = new ContainerBuilder()
+    .setAccentColor(COLORS.BRAND_PURPLE)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')))
+    .addSeparatorComponents(smallDivider())
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('info')} **Minimalna prowizja** wynosi: **${formatAmount2(data.minCommissionPln)} PLN**.`
+      ),
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+    );
+
+  return {
+    components: [container],
+    flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+  };
+}
+
+/**
+ * 3) Panel "Oblicz Prowizję" — interaktywne kalkulatory.
+ */
+function buildCalculatorPanelPayload(guildConfig, guild = null) {
+  const em = createEmojiResolver(guild);
+  const { url, files } = resolveBannerMedia(guildConfig);
+
+  const forwardBtn = new ButtonBuilder()
+    .setCustomId('exchange:calc_forward')
+    .setLabel('Oblicz ile otrzymasz')
+    .setEmoji(em.uiComp('cart'))
+    .setStyle(ButtonStyle.Primary);
+
+  const reverseBtn = new ButtonBuilder()
+    .setCustomId('exchange:calc_reverse')
+    .setLabel('Oblicz ile musisz wysłać')
+    .setEmoji(em.uiComp('timer'))
+    .setStyle(ButtonStyle.Secondary);
+
+  const container = new ContainerBuilder()
+    .setAccentColor(COLORS.BRAND_PURPLE)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('developer')} **Chcesz szybko obliczyć ile dokładnie otrzymasz** po odliczeniu prowizji lub **ile wysłać**, aby dostać konkretną kwotę?`
+      ),
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('info')} Wybierz kalkulator poniżej — obsługujemy **PLN**, **USD** oraz **EUR**.`
+      )
+    )
+    .addSeparatorComponents(smallDivider());
+
+  if (url) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(url))
+    );
+  }
+
+  container
+    .addActionRowComponents(new ActionRowBuilder().addComponents(forwardBtn, reverseBtn))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+    );
+
+  return {
+    components: [container],
+    files,
+    flags: MessageFlags.IsComponentsV2,
+  };
+}
+
+/**
+ * 3b) Efemeryczny wynik kalkulatora prowizji (Components V2).
+ */
+function buildCalculatorResultPayload(calc, { reverse = false, guild = null } = {}) {
+  const em = createEmojiResolver(guild);
+  const arrow = em.uiText('arrow');
+  const cur = calc.currency.code;
+  const plnNoteSend = cur !== 'PLN' ? ` *(≈ ${calc.amountPlnFormatted} PLN)*` : '';
+  const plnNoteNet = cur !== 'PLN' ? ` *(≈ ${calc.netPlnFormatted} PLN)*` : '';
+  const feeNote = calc.usedMinFee
+    ? `\`${calc.effectiveFeeFormatted} ${cur}\` *(minimalna prowizja ${formatAmount2(calc.minCommissionPln ?? LIMITS.MIN_COMMISSION_PLN)} PLN)*`
+    : `**${calc.feePercent}%** (\`${calc.effectiveFeeFormatted} ${cur}\`)`;
+
+  const heading = reverse
+    ? `### ${em.uiText('timer')} Wynik kalkulatora — Ile musisz wysłać`
+    : `### ${em.uiText('developer')} Wynik kalkulatora — Ile otrzymasz`;
+
+  const fromIcon = em.methodText(calc.from.id, calc.from.emoji);
+  const toIcon = em.methodText(calc.to.id, calc.to.emoji);
+
+  const lines = [
+    `> ${em.uiText('cart')} **Wymiana:** ${fromIcon} **${calc.from.label}** ${arrow} ${toIcon} **${calc.to.label}**`,
+    reverse
+      ? `> ${em.uiText('timer')} **Docelowa kwota do otrzymania:** \`${calc.desiredNetFormatted} ${cur}\``
+      : null,
+    `> ${arrow} **Kwota wysyłana:** **\`${calc.amountFormatted} ${cur}\`**${plnNoteSend}`,
+    `> ${em.uiText('info')} **Prowizja:** ${feeNote}`,
+    `> ${em.uiText('success')} **Otrzymasz na ${calc.to.label}:** **\`${calc.netFormatted} ${cur}\`**${plnNoteNet}`,
+  ].filter(Boolean);
+
+  const container = new ContainerBuilder()
+    .setAccentColor(COLORS.BRAND_PURPLE)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(heading))
+    .addSeparatorComponents(smallDivider())
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')))
+    .addSeparatorComponents(smallDivider())
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('ticket')} Podoba Ci się wynik? Przejdź na kanał tworzenia ticketów i otwórz wymianę!`
+      ),
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+    );
+
+  return {
+    components: [container],
+    flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+  };
+}
+
+/**
+ * Wspólny builder 4 pól wymiany w modalu (z customowymi ikonami metod płatności).
+ */
+function buildExchangeModalLabels({
+  amountLabel = 'JAKA KWOTA:',
+  amountPlaceholder = 'Przykład: 100',
+  defaultAmount = null,
+  defaultFrom = null,
+  defaultTo = null,
+  defaultCurrency = 'PLN',
+  guild = null,
+} = {}) {
+  const em = createEmojiResolver(guild);
+
+  const amountInput = new TextInputBuilder()
+    .setCustomId('amount')
+    .setPlaceholder(amountPlaceholder)
+    .setStyle(TextInputStyle.Short)
+    .setRequired(true)
+    .setMinLength(1)
+    .setMaxLength(14);
+
+  if (defaultAmount) {
+    amountInput.setValue(String(defaultAmount));
+  }
+
+  const fromSelect = new StringSelectMenuBuilder()
+    .setCustomId('from_method')
+    .setPlaceholder('Nie wybrano żadnej opcji.')
+    .setRequired(true)
+    .setMinValues(1)
+    .setMaxValues(1)
+    .addOptions(
+      FROM_METHODS.map((m) =>
+        new StringSelectMenuOptionBuilder()
+          .setLabel(m.label)
+          .setValue(m.id)
+          .setEmoji(em.methodComp(m.id, m.emoji))
+          .setDefault(defaultFrom === m.id)
+      )
+    );
+
+  const toSelect = new StringSelectMenuBuilder()
+    .setCustomId('to_method')
+    .setPlaceholder('Nie wybrano żadnej opcji.')
+    .setRequired(true)
+    .setMinValues(1)
+    .setMaxValues(1)
+    .addOptions(
+      TO_METHODS.map((m) =>
+        new StringSelectMenuOptionBuilder()
+          .setLabel(m.label)
+          .setValue(m.id)
+          .setEmoji(em.methodComp(m.id, m.emoji))
+          .setDefault(defaultTo === m.id)
+      )
+    );
+
+  const currencySelect = new StringSelectMenuBuilder()
+    .setCustomId('currency')
+    .setPlaceholder('Wybierz walutę')
+    .setRequired(true)
+    .setMinValues(1)
+    .setMaxValues(1)
+    .addOptions(
+      CURRENCIES.map((c) =>
+        new StringSelectMenuOptionBuilder()
+          .setLabel(c.label)
+          .setValue(c.code)
+          .setEmoji(em.currencyComp(c.code, c.emoji))
+          .setDefault((defaultCurrency || 'PLN') === c.code)
+      )
+    );
+
+  return [
+    new LabelBuilder().setLabel(amountLabel).setTextInputComponent(amountInput),
+    new LabelBuilder().setLabel('Z CZEGO:').setStringSelectMenuComponent(fromSelect),
+    new LabelBuilder().setLabel('NA CO:').setStringSelectMenuComponent(toSelect),
+    new LabelBuilder().setLabel('JAKĄ WALUTĘ POSIADASZ:').setStringSelectMenuComponent(currencySelect),
+  ];
+}
+
+/**
+ * Modal otwierany po wybraniu kategorii w panelu ticketów.
+ */
+function buildCategoryModal(categoryId, guild = null) {
+  const category = CATEGORY_MAP.get(categoryId);
+  if (!category) return null;
+
+  if (category.hasExchangeForm) {
+    return new ModalBuilder()
+      .setCustomId(`ticket:modal_create:${category.id}`)
+      .setTitle(category.modalTitle)
+      .addLabelComponents(...buildExchangeModalLabels({ guild }));
+  }
+
+  const subjectInput = new TextInputBuilder()
+    .setCustomId('subject')
+    .setPlaceholder('Krótki temat sprawy')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(true)
+    .setMinLength(3)
+    .setMaxLength(100);
+
+  const detailsInput = new TextInputBuilder()
+    .setCustomId('details')
+    .setPlaceholder('Opisz dokładnie w czym możemy pomóc...')
+    .setStyle(TextInputStyle.Paragraph)
+    .setRequired(true)
+    .setMinLength(5)
+    .setMaxLength(1000);
+
+  return new ModalBuilder()
+    .setCustomId(`ticket:modal_create:${category.id}`)
+    .setTitle(category.modalTitle)
+    .addLabelComponents(
+      new LabelBuilder().setLabel('TEMAT:').setTextInputComponent(subjectInput),
+      new LabelBuilder().setLabel('OPIS SPRAWY:').setTextInputComponent(detailsInput)
+    );
+}
+
+/**
+ * Modale kalkulatorów prowizji.
+ */
+function buildCalculatorModal(mode = 'forward', guild = null) {
+  const isReverse = mode === 'reverse';
+  return new ModalBuilder()
+    .setCustomId(`exchange:calc_modal:${isReverse ? 'reverse' : 'forward'}`)
+    .setTitle(isReverse ? 'Kalkulator: Ile wysłać?' : 'Kalkulator prowizji')
+    .addLabelComponents(
+      ...buildExchangeModalLabels({
+        amountLabel: isReverse ? 'ILE CHCESZ OTRZYMAĆ:' : 'JAKA KWOTA:',
+        amountPlaceholder: 'Przykład: 100',
+        guild,
+      })
+    );
+}
+
+/**
+ * Modal edycji ustawień istniejącego ticketa wymiany ("Zmień ustawienia").
+ */
+function buildEditTicketModal(ticket, guild = null) {
+  const defaultAmount =
+    typeof ticket.amountOriginalCents === 'number' && ticket.amountOriginalCents > 0
+      ? formatPln(ticket.amountOriginalCents)
+      : null;
+
+  return new ModalBuilder()
+    .setCustomId(`ticket:modal_edit:${ticket.id}`)
+    .setTitle('Zmień ustawienia wymiany')
+    .addLabelComponents(
+      ...buildExchangeModalLabels({
+        defaultAmount,
+        defaultFrom: ticket.fromMethod,
+        defaultTo: ticket.toMethod,
+        defaultCurrency: ticket.currencyCode || 'PLN',
+        guild,
+      })
+    );
+}
+
+/**
+ * Modal zamknięcia ticketa z opcjonalnym powodem.
+ */
+function buildCloseReasonModal(ticketId) {
+  const reasonInput = new TextInputBuilder()
+    .setCustomId('reason')
+    .setPlaceholder('Np. Wymiana zrealizowana / Brak odpowiedzi / Rezygnacja')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false)
+    .setMaxLength(200);
+
+  return new ModalBuilder()
+    .setCustomId(`ticket:modal_close:${ticketId}`)
+    .setTitle('Zamknij ticketa')
+    .addLabelComponents(
+      new LabelBuilder().setLabel('Powód zamknięcia (opcjonalnie)').setTextInputComponent(reasonInput)
+    );
+}
+
+/**
+ * Modal dodawania dowolnego użytkownika do kanału ticketa (natywny Discord User Picker).
+ */
+function buildAddUserModal(ticketId) {
+  const userSelect = new UserSelectMenuBuilder()
+    .setCustomId('target_user')
+    .setPlaceholder('Wyszukaj i wybierz osobę z serwera...')
+    .setRequired(true)
+    .setMinValues(1)
+    .setMaxValues(1);
+
+  return new ModalBuilder()
+    .setCustomId(`ticket:modal_add_user:${ticketId}`)
+    .setTitle('Dodaj osobę do ticketa')
+    .addLabelComponents(
+      new LabelBuilder().setLabel('Wybierz użytkownika').setUserSelectMenuComponent(userSelect)
+    );
+}
+
+/**
+ * Modal ręcznego wystawiania Legit Checka na #legit-check (zwraca prawdziwe komunikaty Ephemeral "Dismiss message").
+ */
+function buildLegitCheckModal() {
+  const vouchInput = new TextInputBuilder()
+    .setCustomId('vouch_text')
+    .setPlaceholder('+rep <@ID> wymiana 50.00 PLN BLIK na LTC')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(true)
+    .setMinLength(10)
+    .setMaxLength(200);
+
+  return new ModalBuilder()
+    .setCustomId('legit:submit_modal')
+    .setTitle('Wystaw Legit Check')
+    .addLabelComponents(
+      new LabelBuilder().setLabel('Wklej dokładny wzór swojej wymiany:').setTextInputComponent(vouchInput)
+    );
+}
+
+/**
+ * Wiadomość podsumowująca ticket w stylu Components V2 + customowe ikony + ping ról wymieniających.
+ */
+function buildTicketSummaryComponents(ticket, { mentionLine = null, guild = null } = {}) {
+  const em = createEmojiResolver(guild);
+  const arrow = em.uiText('arrow');
+  const category = CATEGORY_MAP.get(ticket.categoryType) || {
+    title: 'Ticket',
+    hasExchangeForm: false,
+  };
+  const isClosed = ticket.status === 'CLOSED';
+  const isCompleted = ticket.status === 'COMPLETED';
+
+  let statusText = '`Oczekuje na wymieniającego`';
+  if (isClosed) {
+    statusText = '`ZAMKNIĘTY`';
+  } else if (isCompleted) {
+    statusText = `${em.uiText('success')} \`ZAKOŃCZONA WYMIANA\`${ticket.claimedBy ? ` (<@${ticket.claimedBy}>)` : ''}`;
+  } else if (ticket.claimedBy) {
+    statusText = `Przejęty przez <@${ticket.claimedBy}> ${em.uiText('success')}`;
+  }
+
+  const detailLines = [`> ${em.uiText('bot')} **Klient:** <@${ticket.creatorId}>`];
+
+  if (category.hasExchangeForm && ticket.fromMethod && ticket.toMethod && ticket.amountOriginalCents) {
+    const cur = CURRENCY_MAP.get(ticket.currencyCode || 'PLN') || CURRENCIES[0];
+    const calc = calculateExchange(ticket.amountOriginalCents, ticket.fromMethod, ticket.toMethod, cur.code);
+
+    if (calc.ok) {
+      const fromIcon = em.methodText(calc.from.id, calc.from.emoji);
+      const toIcon = em.methodText(calc.to.id, calc.to.emoji);
+      const plnSendNote = cur.code !== 'PLN' ? ` *(≈ ${calc.amountPlnFormatted} PLN)*` : '';
+      const plnNetNote = cur.code !== 'PLN' ? ` *(≈ ${calc.netPlnFormatted} PLN)*` : '';
+      const feeText = calc.usedMinFee
+        ? `\`${calc.effectiveFeeFormatted} ${cur.code}\` *(min. prowizja ${formatAmount2(calc.minCommissionPln ?? LIMITS.MIN_COMMISSION_PLN)} PLN)*`
+        : `**${calc.feePercent}%** (\`${calc.effectiveFeeFormatted} ${cur.code}\`)`;
+
+      detailLines.push(
+        `> ${em.uiText('cart')} **Wymiana:** ${fromIcon} **${calc.from.label}** ${arrow} ${toIcon} **${calc.to.label}**`,
+        `> ${arrow} **Kwota wysyłana:** \`${calc.amountFormatted} ${cur.code}\`${plnSendNote}`,
+        `> ${em.uiText('info')} **Prowizja:** ${feeText}`,
+        `> ${em.uiText('success')} **Do otrzymania:** **\`${calc.netFormatted} ${cur.code}\`**${plnNetNote}`
+      );
+    } else {
+      const fromLabel = METHOD_MAP.get(ticket.fromMethod)?.label || ticket.fromMethod;
+      const toLabel = METHOD_MAP.get(ticket.toMethod)?.label || ticket.toMethod;
+      detailLines.push(
+        `> ${em.uiText('cart')} **Wymiana:** \`${sanitizeInlineCode(fromLabel)} → ${sanitizeInlineCode(toLabel)}\``,
+        `> ${arrow} **Kwota:** \`${formatPln(ticket.amountOriginalCents)} ${cur.code}\``
+      );
+    }
+  } else {
+    detailLines.push(
+      `> ${em.uiText('info')} **Temat:** \`${sanitizeInlineCode(ticket.subject || 'Brak tematu')}\``,
+      `> ${arrow} **Szczegóły:** ${sanitizeUserText(ticket.details || 'Brak opisu.', 1000)}`
+    );
+  }
+
+  detailLines.push(`> ${em.uiText('shield')} **Status:** ${statusText}`);
+
+  const options = [
+    new StringSelectMenuOptionBuilder().setLabel('Przejmij ticketa').setValue('claim').setEmoji(em.uiComp('timer')),
+    new StringSelectMenuOptionBuilder().setLabel('Oznacz jako zrealizowane').setValue('complete').setEmoji(em.uiComp('success')),
+    new StringSelectMenuOptionBuilder().setLabel('Dodaj osobę').setValue('add_user').setEmoji(em.uiComp('bot')),
+    new StringSelectMenuOptionBuilder().setLabel('Powiadom Wymieniającego').setValue('notify').setEmoji(em.uiComp('bell')),
+    new StringSelectMenuOptionBuilder().setLabel('Odprzejmij ticketa').setValue('unclaim').setEmoji(em.uiComp('hammer')),
+    new StringSelectMenuOptionBuilder().setLabel('Zamknij ticketa').setValue('close').setEmoji(em.uiComp('shield')),
+  ];
+
+  const manageMenu = new StringSelectMenuBuilder()
+    .setCustomId(`ticket:manage:${ticket.id}`)
+    .setPlaceholder('Zarządzaj wymianą...')
+    .setDisabled(isClosed)
+    .addOptions(options);
+
+  const container = new ContainerBuilder()
+    .setAccentColor(isCompleted ? COLORS.SUCCESS_GREEN : COLORS.BRAND_PURPLE)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`### ${em.uiText('ticket')} Ticket #${ticket.ticketNumber} — ${category.title}`)
+    )
+    .addSeparatorComponents(smallDivider())
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(detailLines.join('\n')))
+    .addSeparatorComponents(smallDivider());
+
+  if (category.hasExchangeForm) {
+    container.addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('info')} **WAŻNE:** Wyślij środki dopiero gdy wymieniający przejmie ticketa! Nie podawaj kodów przed przejęciem.`
+      )
+    );
+  }
+
+  container
+    .addActionRowComponents(new ActionRowBuilder().addComponents(manageMenu))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+    );
+
+  const components = [];
+  if (mentionLine) {
+    components.push(new TextDisplayBuilder().setContent(mentionLine));
+  }
+  components.push(container);
+
+  return components;
+}
+
+/**
+ * Embed losowania przejęcia ticketa (z customowymi ikonami).
+ */
+function buildRaffleEmbed({ secondsLeft, participants, finished = false, winnerId = null, guild = null }) {
+  const em = createEmojiResolver(guild);
+  const arrow = em.uiText('arrow');
+
+  const participantText =
+    participants.length > 0
+      ? participants
+        .map((p) => {
+          const limitTag =
+            typeof p.limitGrosze === 'number'
+              ? ` [ LIMIT ${Math.floor(p.limitGrosze / 100)} ]`
+              : ' [ NO LIMIT ]';
+          return `<@${p.userId}>${limitTag}`;
+        })
+        .join(' ')
+      : '`Brak uczestników`';
+
+  if (finished && winnerId) {
+    return new EmbedBuilder()
+      .setColor(COLORS.SUCCESS_GREEN)
+      .setDescription(
+        [
+          `### ${em.uiText('success')} Przejmowanie ticketa`,
+          `${arrow} Losowanie zakończone! Ticket przejmuje: <@${winnerId}>`,
+          `${arrow} Brali udział : ${participantText}`,
+        ].join('\n')
+      );
+  }
+
+  return new EmbedBuilder()
+    .setColor(COLORS.RAFFLE_DARK)
+    .setDescription(
+      [
+        `### ${em.uiText('timer')} Przejmowanie ticketa`,
+        `${arrow} Koniec losowania za \`${Math.max(0, secondsLeft)}s\``,
+        `${arrow} Bierze udział : ${participantText}`,
+      ].join('\n')
+    );
+}
+
+function buildRaffleComponents(ticketId, disabled = false, guild = null) {
+  const em = createEmojiResolver(guild);
+  const joinBtn = new ButtonBuilder()
+    .setCustomId(`ticket:raffle_join:${ticketId}`)
+    .setLabel('Dołącz')
+    .setEmoji(em.uiComp('cart'))
+    .setStyle(ButtonStyle.Success)
+    .setDisabled(disabled);
+
+  return [new ActionRowBuilder().addComponents(joinBtn)];
+}
+
+function buildCompletedTicketComponents(ticketId, guild = null) {
+  const em = createEmojiResolver(guild);
+  const closeBtn = new ButtonBuilder()
+    .setCustomId(`ticket:quick_close:${ticketId}`)
+    .setLabel('Zamknij ticketa')
+    .setEmoji(em.uiComp('shield'))
+    .setStyle(ButtonStyle.Danger);
+
+  return [new ActionRowBuilder().addComponents(closeBtn)];
+}
+
+/**
+ * Buduje dokładną treść wiadomości Legit Check:
+ * `+rep <@realizator> wymiana <ilosc> <waluta> <metoda> na <metoda2>`
+ */
+function formatLegitCheckText(ticket, realizatorId) {
+  const targetMention = realizatorId ? `<@${realizatorId}>` : '@Realizator';
+  if (ticket.categoryType === 'exchange' && ticket.fromMethod && ticket.toMethod && ticket.amountOriginalCents) {
+    const fromLabel = METHOD_MAP.get(ticket.fromMethod)?.label || ticket.fromMethod;
+    const toLabel = METHOD_MAP.get(ticket.toMethod)?.label || ticket.toMethod;
+    const cur = CURRENCY_MAP.get(ticket.currencyCode || 'PLN')?.code || 'PLN';
+    const amount = formatPln(ticket.amountOriginalCents);
+    return `+rep ${targetMention} wymiana ${amount} ${cur} ${fromLabel} na ${toLabel}`;
+  }
+  return `+rep ${targetMention} szybka i bezproblemowa obsługa!`;
+}
+
+/**
+ * Informacyjny panel kanału #legit-check (kompaktowy wzór + przykład bez banera i bez przycisku).
+ */
+function buildLegitCheckInfoPayload(guildConfig, guild = null) {
+  const em = createEmojiResolver(guild);
+
+  const container = new ContainerBuilder()
+    .setAccentColor(COLORS.BRAND_PURPLE)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('info')} **Wzór:**\n\`+rep @realizator wymiana [KWOTA] [Z CZEGO] na [NA CO]\``
+      ),
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('success')} **Przykład:**\n+rep @bub3ns wymiana 100.00 PLN BLIK na LTC`
+      )
+    )
+    .addSeparatorComponents(smallDivider())
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+    );
+
+  return {
+    components: [container],
+    flags: MessageFlags.IsComponentsV2,
+  };
+}
+
+/**
+ * Informacyjny panel bezpieczeństwa na kanale #czy-legit / zaufanie.
+ */
+function buildTrustGuidePayload(guildConfig, guild = null, legitChannelId = null) {
+  const em = createEmojiResolver(guild);
+  const { url, files } = resolveBannerMedia(guildConfig);
+  const legitMention = legitChannelId ? `<#${legitChannelId}>` : '`#legit-check`';
+
+  const container = new ContainerBuilder()
+    .setAccentColor(COLORS.BRAND_PURPLE)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`### ${em.uiText('shield')} Bezpieczeństwo i Weryfikacja — ${BRAND.NAME}`),
+      new TextDisplayBuilder().setContent(
+        [
+          `> ${em.uiText('success')} Wszystkie zweryfikowane opinie klientów znajdziesz na kanale ${legitMention}.`,
+          `> ${em.uiText('info')} Po każdej zakończonej wymianie klient może kliknąć **Wystaw automatycznie** w tickecie, co publikuje autentyczny wpis z jego nickiem i avatarem.`,
+          `> ${em.uiText('shield')} **Zasady bezpieczeństwa:**`,
+          `> • Nigdy nie wysyłaj pieniędzy ani kodów **przed przejęciem ticketa** przez osobę z rolą **Realizator**.`,
+          `> • Realizatorzy nigdy nie piszą pierwsi w prywatnych wiadomościach (DM) z prośbą o przelew.`,
+          `> • Zawsze sprawdzaj wyliczenie kwoty i prowizji w podsumowaniu bota.`,
+        ].join('\n')
+      )
+    )
+    .addSeparatorComponents(smallDivider());
+
+  if (url) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(url))
+    );
+  }
+
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+  );
+
+  return {
+    components: [container],
+    files,
+    flags: MessageFlags.IsComponentsV2,
+  };
+}
+
+/**
+ * Czy ticket kwalifikuje się do automatycznego wystawienia Legit Checka (<= 20.00 PLN).
+ */
+function isAutoVouchAllowed(ticket) {
+  if (!ticket) return false;
+  if (typeof ticket.amountGrosze !== 'number' || ticket.amountGrosze <= 0) return true;
+  return ticket.amountGrosze <= LIMITS.MAX_AUTO_VOUCH_PLN * 100;
+}
+
+/**
+ * Ścisłe porównanie wiadomości wysłanej na #legit-check z oczekiwanym wzorem.
+ * Obsługuje wielkie/małe litery oraz <@!ID> -> <@ID>; odrzuca bloki kodu (``` / `) oraz każdy zmieniony/dodatkowy tekst.
+ */
+function normalizeLegitCheckInput(text) {
+  return String(text || '')
+    .replace(/<@!(\d{17,20})>/g, '<@$1>')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function matchesLegitCheckPattern(rawContent, expectedText) {
+  if (!rawContent || !expectedText) return false;
+  return normalizeLegitCheckInput(rawContent) === normalizeLegitCheckInput(expectedText);
+}
+
+/**
+ * Wiadomość wysyłana na czat ticketa po wybraniu "Oznacz jako zrealizowane":
+ * Wzór + Przykład z danymi tej wymiany + Baner + lista opcji (Select Menu zamiast przycisków).
+ * Dla kwot > 20.00 PLN opcja automatycznego wystawienia jest wyłączona — wymagane ręczne wklejenie na #legit-check.
+ */
+function buildTicketCompletedVouchPayload(ticket, realizatorId, guildConfig, guild = null, { vouchSent = false, includeFiles = true } = {}) {
+  const em = createEmojiResolver(guild);
+  const { url, files } = resolveBannerMedia(guildConfig);
+  const vouchPreview = formatLegitCheckText(ticket, realizatorId);
+  const allowAuto = isAutoVouchAllowed(ticket);
+  const legitChanMention = guildConfig?.legitCheckChannelId
+    ? `<#${guildConfig.legitCheckChannelId}>`
+    : '`#legit-check`';
+
+  const menuOptions = [];
+  if (allowAuto && !vouchSent) {
+    menuOptions.push(
+      new StringSelectMenuOptionBuilder()
+        .setLabel('Wystaw automatycznie')
+        .setDescription('Wystawia Legit Check za Ciebie i zamyka ticket (do 20.00 PLN)')
+        .setValue('auto_vouch')
+        .setEmoji(em.uiComp('success'))
+    );
+  }
+  menuOptions.push(
+    new StringSelectMenuOptionBuilder()
+      .setLabel('Kopiuj wzór')
+      .setDescription('Wyświetla gotowy tekst +rep do wklejenia na #legit-check')
+      .setValue('copy_vouch')
+      .setEmoji(em.uiComp('info')),
+    new StringSelectMenuOptionBuilder()
+      .setLabel('Zamknij ticketa')
+      .setDescription('Ręczne zamknięcie ticketa (tylko Realizator / Admin)')
+      .setValue('close')
+      .setEmoji(em.uiComp('shield'))
+  );
+
+  const vouchMenu = new StringSelectMenuBuilder()
+    .setCustomId(`ticket:vouch_menu:${ticket.id}`)
+    .setPlaceholder(vouchSent ? 'Legit Check został już wystawiony' : 'Wybierz opcję...')
+    .setDisabled(ticket.status === 'CLOSED')
+    .addOptions(menuOptions);
+
+  const instructionLine = allowAuto
+    ? `> ${em.uiText('info')} Możesz wybrać **Wystaw automatycznie** poniżej lub wkleić dokładny wzór na ${legitChanMention} — po wystawieniu ticket zamknie się automatycznie.`
+    : `> ${em.uiText('info')} Wymiana przekracza **${formatAmount2(LIMITS.MAX_AUTO_VOUCH_PLN)} PLN** — wklej powyższy **dokładny wzór** ręcznie na kanale ${legitChanMention}, a ticket zamknie się automatycznie!`;
+
+  const container = new ContainerBuilder()
+    .setAccentColor(COLORS.BRAND_PURPLE)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`### ${em.uiText('success')} Wymiana zrealizowana! Wystaw Legit Check`),
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('info')} **Wzór:**\n\`+rep @realizator wymiana [KWOTA] [Z CZEGO] na [NA CO]\``
+      ),
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('success')} **Twój dokładny wzór:**\n${vouchPreview}`
+      ),
+      new TextDisplayBuilder().setContent(instructionLine)
+    )
+    .addSeparatorComponents(smallDivider());
+
+  if (url) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(url))
+    );
+  }
+
+  container
+    .addActionRowComponents(new ActionRowBuilder().addComponents(vouchMenu))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+    );
+
+  return {
+    components: [container],
+    ...(includeFiles ? { files } : {}),
+    flags: MessageFlags.IsComponentsV2,
+  };
+}
+
+module.exports = {
+  buildTicketPanelPayload,
+  buildFeesPanelPayload,
+  buildFeesDetailPayload,
+  buildCalculatorPanelPayload,
+  buildCalculatorResultPayload,
+  buildLegitCheckInfoPayload,
+  buildTrustGuidePayload,
+  buildTicketCompletedVouchPayload,
+  formatLegitCheckText,
+  isAutoVouchAllowed,
+  matchesLegitCheckPattern,
+  buildCategoryModal,
+  buildCalculatorModal,
+  buildEditTicketModal,
+  buildCloseReasonModal,
+  buildAddUserModal,
+  buildLegitCheckModal,
+  buildTicketSummaryComponents,
+  buildRaffleEmbed,
+  buildRaffleComponents,
+  buildCompletedTicketComponents,
+  DEFAULT_BANNER_PATH,
+  DEFAULT_AVATAR_PATH,
+};

@@ -1,0 +1,181 @@
+{
+  "_instrukcja": "Edytuj liczby i zapisz plik (Ctrl+S) — bot automatycznie wczyta nowe prowizje bez restartu! Stawki są w procentach (0-99). Aby wyłączyć parę, usuń ją z listy.",
+  "minimalna_prowizja_pln": 3,
+  "minimalna_kwota_pln": 10,
+  "maksymalna_kwota_pln": 100000,
+  "kursy_walut_pln": {
+    "PLN": 1.0,
+    "USD": 4.0,
+    "EUR": 4.3
+  },
+  "prowizje": {
+    "blik": {
+      "paypal": 2,
+      "crypto": 8,
+      "ltc": 8,
+      "btc": 8,
+      "sol": 8,
+      "eth": 8,
+      "skrill": 2,
+      "revolut": 3,
+      "zen": 3,
+      "psc": 5
+    },
+    "kod_blik": {
+      "paypal": 6,
+      "crypto": 11,
+      "ltc": 11,
+      "btc": 11,
+      "sol": 11,
+      "eth": 11,
+      "skrill": 6,
+      "revolut": 6,
+      "zen": 6,
+      "psc": 8
+    },
+    "psc": {
+      "blik": 15,
+      "paypal": 15,
+      "revolut": 15,
+      "zen": 15,
+      "skrill": 15,
+      "crypto": 18,
+      "ltc": 18,
+      "btc": 18,
+      "sol": 18,
+      "eth": 18
+    },
+    "psc_no_receipt": {
+      "blik": 25,
+      "paypal": 25,
+      "revolut": 25,
+      "zen": 25,
+      "skrill": 25,
+      "crypto": 28,
+      "ltc": 28,
+      "btc": 28,
+      "sol": 28,
+      "eth": 28
+    },
+    "mypsc": {
+      "blik": 12,
+      "paypal": 12,
+      "revolut": 12,
+      "zen": 12,
+      "skrill": 12,
+      "crypto": 15,
+      "ltc": 15,
+      "btc": 15,
+      "sol": 15,
+      "eth": 15
+    },
+    "paypal": {
+      "blik": 5,
+      "revolut": 5,
+      "zen": 5,
+      "skrill": 5,
+      "crypto": 9,
+      "ltc": 9,
+      "btc": 9,
+      "sol": 9,
+      "eth": 9,
+      "psc": 7
+    },
+    "skrill": {
+      "blik": 5,
+      "paypal": 5,
+      "revolut": 5,
+      "zen": 5,
+      "crypto": 9,
+      "ltc": 9,
+      "btc": 9,
+      "sol": 9,
+      "eth": 9,
+      "psc": 7
+    },
+    "revolut": {
+      "blik": 3,
+      "paypal": 3,
+      "zen": 3,
+      "skrill": 3,
+      "crypto": 8,
+      "ltc": 8,
+      "btc": 8,
+      "sol": 8,
+      "eth": 8,
+      "psc": 5
+    },
+    "zen": {
+      "blik": 3,
+      "paypal": 3,
+      "revolut": 3,
+      "skrill": 3,
+      "crypto": 8,
+      "ltc": 8,
+      "btc": 8,
+      "sol": 8,
+      "eth": 8,
+      "psc": 5
+    },
+    "crypto": {
+      "blik": 4,
+      "paypal": 5,
+      "revolut": 4,
+      "zen": 4,
+      "skrill": 5,
+      "psc": 6,
+      "ltc": 3,
+      "btc": 3,
+      "sol": 3,
+      "eth": 3
+    },
+    "ltc": {
+      "blik": 4,
+      "paypal": 5,
+      "revolut": 4,
+      "zen": 4,
+      "skrill": 5,
+      "psc": 6,
+      "crypto": 3,
+      "btc": 3,
+      "sol": 3,
+      "eth": 3
+    },
+    "btc": {
+      "blik": 4,
+      "paypal": 5,
+      "revolut": 4,
+      "zen": 4,
+      "skrill": 5,
+      "psc": 6,
+      "crypto": 3,
+      "ltc": 3,
+      "sol": 3,
+      "eth": 3
+    },
+    "sol": {
+      "blik": 4,
+      "paypal": 5,
+      "revolut": 4,
+      "zen": 4,
+      "skrill": 5,
+      "psc": 6,
+      "crypto": 3,
+      "ltc": 3,
+      "btc": 3,
+      "eth": 3
+    },
+    "eth": {
+      "blik": 4,
+      "paypal": 5,
+      "revolut": 4,
+      "zen": 4,
+      "skrill": 5,
+      "psc": 6,
+      "crypto": 3,
+      "ltc": 3,
+      "btc": 3,
+      "sol": 3
+    }
+  }
+}

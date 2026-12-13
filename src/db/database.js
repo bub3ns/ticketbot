@@ -1,0 +1,797 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { LIMITS } = require('../../config/defaults');
+
+class TicketDatabase {
+  constructor(dbPath) {
+    this.dbPath = dbPath;
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+
+    this.db = new DatabaseSync(dbPath);
+    this.init();
+  }
+
+  init() {
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA synchronous = NORMAL;
+
+      CREATE TABLE IF NOT EXISTS guild_configs (
+        guild_id TEXT PRIMARY KEY,
+        seller_role_id TEXT,
+        admin_role_id TEXT,
+        limit20_role_id TEXT,
+        limit50_role_id TEXT,
+        limit100_role_id TEXT,
+        limit200_role_id TEXT,
+        nolimit_role_id TEXT,
+        default_category_id TEXT,
+        buy_tier1_category_id TEXT,
+        buy_tier2_category_id TEXT,
+        buy_tier3_category_id TEXT,
+        buy_tier4_category_id TEXT,
+        buy_tier5_category_id TEXT,
+        sell_category_id TEXT,
+        other_category_id TEXT,
+        log_channel_id TEXT,
+        legit_check_channel_id TEXT,
+        legit_check_sticky_message_id TEXT,
+        panel_banner_url TEXT,
+        panel_title TEXT,
+        raffle_seconds INTEGER NOT NULL DEFAULT ${LIMITS.DEFAULT_RAFFLE_SECONDS},
+        max_open_tickets INTEGER NOT NULL DEFAULT ${LIMITS.DEFAULT_MAX_OPEN_TICKETS_PER_USER},
+        default_seller_limit_grosze INTEGER,
+        lock_on_claim INTEGER NOT NULL DEFAULT 0,
+        dm_transcripts INTEGER NOT NULL DEFAULT 1,
+        ticket_counter INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tickets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        ticket_number INTEGER NOT NULL,
+        channel_id TEXT NOT NULL UNIQUE,
+        main_message_id TEXT,
+        warning_message_id TEXT,
+        creator_id TEXT NOT NULL,
+        category_type TEXT NOT NULL,
+        server_id TEXT,
+        payment_id TEXT,
+        from_method TEXT,
+        to_method TEXT,
+        currency_code TEXT NOT NULL DEFAULT 'PLN',
+        amount_original_cents INTEGER,
+        amount_grosze INTEGER,
+        subject TEXT,
+        details TEXT,
+        status TEXT NOT NULL DEFAULT 'OPEN',
+        claimed_by TEXT,
+        claimed_at INTEGER,
+        completed_by TEXT,
+        completed_at INTEGER,
+        closed_by TEXT,
+        closed_at INTEGER,
+        close_reason TEXT,
+        vouch_sent INTEGER NOT NULL DEFAULT 0,
+        last_notify_at INTEGER DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(guild_id, ticket_number)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_tickets_guild_status
+        ON tickets(guild_id, status);
+
+      CREATE INDEX IF NOT EXISTS idx_tickets_guild_creator_status
+        ON tickets(guild_id, creator_id, status);
+
+      CREATE INDEX IF NOT EXISTS idx_tickets_guild_claimer_status
+        ON tickets(guild_id, claimed_by, status);
+
+      CREATE TABLE IF NOT EXISTS seller_limits (
+        guild_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        limit_grosze INTEGER,
+        set_by TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        ticket_id INTEGER,
+        actor_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        metadata_json TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_audit_guild_created
+        ON audit_logs(guild_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS ticket_blacklist (
+        guild_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        reason TEXT,
+        added_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS bot_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sellers (
+        guild_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        ltc_address TEXT NOT NULL,
+        limit_grosze INTEGER,
+        added_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+      );
+    `);
+
+    this.migrateSchema();
+    this.prepareStatements();
+  }
+
+  migrateSchema() {
+    const cols = this.db.prepare('PRAGMA table_info(guild_configs)').all();
+    const names = new Set(cols.map((c) => c.name));
+    if (!names.has('lock_on_claim')) {
+      this.db.exec('ALTER TABLE guild_configs ADD COLUMN lock_on_claim INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!names.has('dm_transcripts')) {
+      this.db.exec('ALTER TABLE guild_configs ADD COLUMN dm_transcripts INTEGER NOT NULL DEFAULT 1');
+    }
+    if (!names.has('buy_tier4_category_id')) {
+      this.db.exec('ALTER TABLE guild_configs ADD COLUMN buy_tier4_category_id TEXT');
+    }
+    if (!names.has('buy_tier5_category_id')) {
+      this.db.exec('ALTER TABLE guild_configs ADD COLUMN buy_tier5_category_id TEXT');
+    }
+    for (const roleCol of [
+      'limit20_role_id',
+      'limit50_role_id',
+      'limit100_role_id',
+      'limit200_role_id',
+      'nolimit_role_id',
+      'legit_check_channel_id',
+      'legit_check_sticky_message_id',
+    ]) {
+      if (!names.has(roleCol)) {
+        this.db.exec(`ALTER TABLE guild_configs ADD COLUMN ${roleCol} TEXT`);
+      }
+    }
+
+    // Jeśli serwer nie ma jeszcze żadnego ticketa, a licznik był na starym domyślnym 1000, zacznij od 0 (pierwszy ticket = 1)
+    this.db.exec(`
+      UPDATE guild_configs
+      SET ticket_counter = 0
+      WHERE ticket_counter = 1000
+        AND NOT EXISTS (SELECT 1 FROM tickets WHERE tickets.guild_id = guild_configs.guild_id)
+    `);
+
+    const ticketCols = this.db.prepare('PRAGMA table_info(tickets)').all();
+    const ticketColNames = new Set(ticketCols.map((c) => c.name));
+    if (!ticketColNames.has('from_method')) {
+      this.db.exec('ALTER TABLE tickets ADD COLUMN from_method TEXT');
+    }
+    if (!ticketColNames.has('to_method')) {
+      this.db.exec('ALTER TABLE tickets ADD COLUMN to_method TEXT');
+    }
+    if (!ticketColNames.has('currency_code')) {
+      this.db.exec("ALTER TABLE tickets ADD COLUMN currency_code TEXT NOT NULL DEFAULT 'PLN'");
+    }
+    if (!ticketColNames.has('amount_original_cents')) {
+      this.db.exec('ALTER TABLE tickets ADD COLUMN amount_original_cents INTEGER');
+    }
+    if (!ticketColNames.has('vouch_sent')) {
+      this.db.exec('ALTER TABLE tickets ADD COLUMN vouch_sent INTEGER NOT NULL DEFAULT 0');
+    }
+  }
+
+  prepareStatements() {
+    this.stmts = {
+      getGuildConfig: this.db.prepare('SELECT * FROM guild_configs WHERE guild_id = ?'),
+      ensureGuildConfig: this.db.prepare(`
+        INSERT INTO guild_configs (guild_id, updated_at)
+        VALUES (?, ?)
+        ON CONFLICT(guild_id) DO NOTHING
+      `),
+      incrementCounter: this.db.prepare(`
+        UPDATE guild_configs
+        SET ticket_counter = ticket_counter + 1, updated_at = ?
+        WHERE guild_id = ?
+        RETURNING ticket_counter
+      `),
+      countOpenByCreator: this.db.prepare(`
+        SELECT COUNT(*) AS cnt
+        FROM tickets
+        WHERE guild_id = ? AND creator_id = ? AND status IN ('OPEN', 'RAFFLING', 'CLAIMED')
+      `),
+      insertTicket: this.db.prepare(`
+        INSERT INTO tickets (
+          guild_id, ticket_number, channel_id, main_message_id, warning_message_id,
+          creator_id, category_type, from_method, to_method, currency_code,
+          amount_original_cents, amount_grosze, subject, details, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+      `),
+      getTicketByChannel: this.db.prepare(`
+        SELECT * FROM tickets WHERE guild_id = ? AND channel_id = ?
+      `),
+      getTicketById: this.db.prepare(`
+        SELECT * FROM tickets WHERE guild_id = ? AND id = ?
+      `),
+      getPendingVouchTicketsByCreator: this.db.prepare(`
+        SELECT * FROM tickets
+        WHERE guild_id = ? AND creator_id = ? AND status = 'COMPLETED' AND vouch_sent = 0
+        ORDER BY completed_at DESC
+        LIMIT 5
+      `),
+      updateTicketMessages: this.db.prepare(`
+        UPDATE tickets
+        SET main_message_id = ?, warning_message_id = ?, updated_at = ?
+        WHERE guild_id = ? AND id = ?
+      `),
+      setTicketStatus: this.db.prepare(`
+        UPDATE tickets
+        SET status = ?, updated_at = ?
+        WHERE guild_id = ? AND id = ?
+      `),
+      claimTicket: this.db.prepare(`
+        UPDATE tickets
+        SET status = 'CLAIMED', claimed_by = ?, claimed_at = ?, updated_at = ?
+        WHERE guild_id = ? AND id = ? AND status IN ('OPEN', 'RAFFLING')
+      `),
+      unclaimTicket: this.db.prepare(`
+        UPDATE tickets
+        SET status = 'OPEN', claimed_by = NULL, claimed_at = NULL, updated_at = ?
+        WHERE guild_id = ? AND id = ? AND status = 'CLAIMED'
+      `),
+      completeTicket: this.db.prepare(`
+        UPDATE tickets
+        SET status = 'COMPLETED', completed_by = ?, completed_at = ?, updated_at = ?
+        WHERE guild_id = ? AND id = ? AND status = 'CLAIMED' AND claimed_by IS NOT NULL
+      `),
+      closeTicket: this.db.prepare(`
+        UPDATE tickets
+        SET status = 'CLOSED', closed_by = ?, closed_at = ?, close_reason = ?, updated_at = ?
+        WHERE guild_id = ? AND id = ? AND status != 'CLOSED'
+      `),
+      updateTicketTransaction: this.db.prepare(`
+        UPDATE tickets
+        SET from_method = ?, to_method = ?, currency_code = ?, amount_original_cents = ?, amount_grosze = ?, updated_at = ?
+        WHERE guild_id = ? AND id = ? AND status != 'CLOSED'
+      `),
+      updateLastNotify: this.db.prepare(`
+        UPDATE tickets
+        SET last_notify_at = ?, updated_at = ?
+        WHERE guild_id = ? AND id = ?
+      `),
+      markVouchSent: this.db.prepare(`
+        UPDATE tickets
+        SET vouch_sent = 1, updated_at = ?
+        WHERE guild_id = ? AND id = ? AND vouch_sent = 0
+      `),
+      recoverStaleRaffles: this.db.prepare(`
+        UPDATE tickets
+        SET status = 'OPEN', updated_at = ?
+        WHERE status = 'RAFFLING'
+      `),
+      getSellerLimit: this.db.prepare(`
+        SELECT limit_grosze FROM seller_limits WHERE guild_id = ? AND user_id = ?
+      `),
+      upsertSellerLimit: this.db.prepare(`
+        INSERT INTO seller_limits (guild_id, user_id, limit_grosze, set_by, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(guild_id, user_id)
+        DO UPDATE SET limit_grosze = excluded.limit_grosze, set_by = excluded.set_by, updated_at = excluded.updated_at
+      `),
+      deleteSellerLimit: this.db.prepare(`
+        DELETE FROM seller_limits WHERE guild_id = ? AND user_id = ?
+      `),
+      listSellerLimits: this.db.prepare(`
+        SELECT user_id, limit_grosze, updated_at
+        FROM seller_limits
+        WHERE guild_id = ?
+        ORDER BY COALESCE(limit_grosze, 999999999) DESC
+        LIMIT 25
+      `),
+      insertAuditLog: this.db.prepare(`
+        INSERT INTO audit_logs (guild_id, ticket_id, actor_id, action, metadata_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `),
+      getGuildStats: this.db.prepare(`
+        SELECT
+          COUNT(*) AS total_tickets,
+          SUM(CASE WHEN status IN ('OPEN', 'RAFFLING', 'CLAIMED') THEN 1 ELSE 0 END) AS active_tickets,
+          SUM(CASE WHEN status = 'COMPLETED' OR completed_at IS NOT NULL THEN 1 ELSE 0 END) AS completed_tickets,
+          SUM(CASE WHEN vouch_sent = 1 THEN 1 ELSE 0 END) AS vouches_count,
+          COALESCE(SUM(CASE WHEN completed_at IS NOT NULL THEN amount_grosze ELSE 0 END), 0) AS completed_volume_grosze
+        FROM tickets
+        WHERE guild_id = ?
+      `),
+      getSellerStats: this.db.prepare(`
+        SELECT
+          COUNT(*) AS completed_count,
+          SUM(CASE WHEN vouch_sent = 1 THEN 1 ELSE 0 END) AS vouches_count,
+          COALESCE(SUM(amount_grosze), 0) AS completed_volume_grosze
+        FROM tickets
+        WHERE guild_id = ? AND (completed_by = ? OR (claimed_by = ? AND completed_at IS NOT NULL))
+      `),
+      getTopSellers: this.db.prepare(`
+        SELECT
+          COALESCE(completed_by, claimed_by) AS seller_id,
+          COUNT(*) AS completed_count,
+          COALESCE(SUM(amount_grosze), 0) AS volume_grosze
+        FROM tickets
+        WHERE guild_id = ? AND completed_at IS NOT NULL AND COALESCE(completed_by, claimed_by) IS NOT NULL
+        GROUP BY COALESCE(completed_by, claimed_by)
+        ORDER BY completed_count DESC, volume_grosze DESC
+        LIMIT 10
+      `),
+      getBlacklistEntry: this.db.prepare(`
+        SELECT user_id, reason, added_by, created_at
+        FROM ticket_blacklist
+        WHERE guild_id = ? AND user_id = ?
+      `),
+      upsertBlacklist: this.db.prepare(`
+        INSERT INTO ticket_blacklist (guild_id, user_id, reason, added_by, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(guild_id, user_id)
+        DO UPDATE SET reason = excluded.reason, added_by = excluded.added_by, created_at = excluded.created_at
+      `),
+      deleteBlacklist: this.db.prepare(`
+        DELETE FROM ticket_blacklist WHERE guild_id = ? AND user_id = ?
+      `),
+      listBlacklist: this.db.prepare(`
+        SELECT user_id, reason, added_by, created_at
+        FROM ticket_blacklist
+        WHERE guild_id = ?
+        ORDER BY created_at DESC
+        LIMIT 25
+      `),
+      getMeta: this.db.prepare('SELECT value FROM bot_meta WHERE key = ?'),
+      setMeta: this.db.prepare(`
+        INSERT INTO bot_meta (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `),
+      upsertSeller: this.db.prepare(`
+        INSERT INTO sellers (guild_id, user_id, ltc_address, limit_grosze, added_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(guild_id, user_id)
+        DO UPDATE SET
+          ltc_address = excluded.ltc_address,
+          limit_grosze = excluded.limit_grosze,
+          added_by = excluded.added_by,
+          updated_at = excluded.updated_at
+      `),
+      getSeller: this.db.prepare(`
+        SELECT guild_id, user_id, ltc_address, limit_grosze, added_by, created_at, updated_at
+        FROM sellers
+        WHERE guild_id = ? AND user_id = ?
+      `),
+      deleteSeller: this.db.prepare(`
+        DELETE FROM sellers WHERE guild_id = ? AND user_id = ?
+      `),
+      listSellers: this.db.prepare(`
+        SELECT guild_id, user_id, ltc_address, limit_grosze, added_by, created_at, updated_at
+        FROM sellers
+        WHERE guild_id = ?
+        ORDER BY COALESCE(limit_grosze, 999999999) DESC, created_at ASC
+        LIMIT 25
+      `),
+    };
+  }
+
+  runInTransaction(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignoruj błąd rollbacku, jeśli transakcja nie była aktywna
+      }
+      throw err;
+    }
+  }
+
+  mapConfigRow(row) {
+    if (!row) return null;
+    return {
+      guildId: row.guild_id,
+      sellerRoleId: row.seller_role_id,
+      adminRoleId: row.admin_role_id,
+      limit20RoleId: row.limit20_role_id || null,
+      limit50RoleId: row.limit50_role_id || null,
+      limit100RoleId: row.limit100_role_id || null,
+      limit200RoleId: row.limit200_role_id || null,
+      nolimitRoleId: row.nolimit_role_id || null,
+      defaultCategoryId: row.default_category_id,
+      buyTier1CategoryId: row.buy_tier1_category_id,
+      buyTier2CategoryId: row.buy_tier2_category_id,
+      buyTier3CategoryId: row.buy_tier3_category_id,
+      buyTier4CategoryId: row.buy_tier4_category_id,
+      buyTier5CategoryId: row.buy_tier5_category_id,
+      sellCategoryId: row.sell_category_id,
+      otherCategoryId: row.other_category_id,
+      logChannelId: row.log_channel_id,
+      legitCheckChannelId: row.legit_check_channel_id || null,
+      legitCheckStickyMessageId: row.legit_check_sticky_message_id || null,
+      panelBannerUrl: row.panel_banner_url,
+      panelTitle: row.panel_title,
+      raffleSeconds: row.raffle_seconds,
+      maxOpenTickets: row.max_open_tickets,
+      defaultSellerLimitGrosze: row.default_seller_limit_grosze,
+      lockOnClaim: Boolean(row.lock_on_claim),
+      dmTranscripts: row.dm_transcripts === undefined ? true : Boolean(row.dm_transcripts),
+      ticketCounter: row.ticket_counter,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  mapTicketRow(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      guildId: row.guild_id,
+      ticketNumber: row.ticket_number,
+      channelId: row.channel_id,
+      mainMessageId: row.main_message_id,
+      warningMessageId: row.warning_message_id,
+      creatorId: row.creator_id,
+      categoryType: row.category_type,
+      fromMethod: row.from_method || row.server_id || null,
+      toMethod: row.to_method || row.payment_id || null,
+      currencyCode: row.currency_code || 'PLN',
+      amountOriginalCents: row.amount_original_cents ?? row.amount_grosze ?? null,
+      amountGrosze: row.amount_grosze,
+      subject: row.subject,
+      details: row.details,
+      status: row.status,
+      claimedBy: row.claimed_by,
+      claimedAt: row.claimed_at,
+      completedBy: row.completed_by,
+      completedAt: row.completed_at,
+      closedBy: row.closed_by,
+      closedAt: row.closed_at,
+      closeReason: row.close_reason,
+      vouchSent: Boolean(row.vouch_sent),
+      lastNotifyAt: row.last_notify_at || 0,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  getOrCreateGuildConfig(guildId) {
+    const now = Date.now();
+    this.stmts.ensureGuildConfig.run(guildId, now);
+    return this.mapConfigRow(this.stmts.getGuildConfig.get(guildId));
+  }
+
+  updateGuildConfig(guildId, patch) {
+    const allowedColumns = Object.freeze({
+      sellerRoleId: 'seller_role_id',
+      adminRoleId: 'admin_role_id',
+      limit20RoleId: 'limit20_role_id',
+      limit50RoleId: 'limit50_role_id',
+      limit100RoleId: 'limit100_role_id',
+      limit200RoleId: 'limit200_role_id',
+      nolimitRoleId: 'nolimit_role_id',
+      defaultCategoryId: 'default_category_id',
+      buyTier1CategoryId: 'buy_tier1_category_id',
+      buyTier2CategoryId: 'buy_tier2_category_id',
+      buyTier3CategoryId: 'buy_tier3_category_id',
+      buyTier4CategoryId: 'buy_tier4_category_id',
+      buyTier5CategoryId: 'buy_tier5_category_id',
+      sellCategoryId: 'sell_category_id',
+      otherCategoryId: 'other_category_id',
+      logChannelId: 'log_channel_id',
+      legitCheckChannelId: 'legit_check_channel_id',
+      legitCheckStickyMessageId: 'legit_check_sticky_message_id',
+      panelBannerUrl: 'panel_banner_url',
+      panelTitle: 'panel_title',
+      raffleSeconds: 'raffle_seconds',
+      maxOpenTickets: 'max_open_tickets',
+      defaultSellerLimitGrosze: 'default_seller_limit_grosze',
+      lockOnClaim: 'lock_on_claim',
+      dmTranscripts: 'dm_transcripts',
+    });
+
+    const entries = Object.entries(patch).filter(
+      ([key, value]) => Object.prototype.hasOwnProperty.call(allowedColumns, key) && value !== undefined
+    );
+
+    const now = Date.now();
+    this.stmts.ensureGuildConfig.run(guildId, now);
+
+    if (entries.length === 0) {
+      return this.getOrCreateGuildConfig(guildId);
+    }
+
+    const setClauses = entries.map(([key]) => `${allowedColumns[key]} = ?`);
+    setClauses.push('updated_at = ?');
+    const values = entries.map(([, val]) => val);
+    values.push(now, guildId);
+
+    const stmt = this.db.prepare(
+      `UPDATE guild_configs SET ${setClauses.join(', ')} WHERE guild_id = ?`
+    );
+    stmt.run(...values);
+
+    return this.getOrCreateGuildConfig(guildId);
+  }
+
+  nextTicketNumber(guildId) {
+    return this.runInTransaction(() => {
+      const now = Date.now();
+      this.stmts.ensureGuildConfig.run(guildId, now);
+      const row = this.stmts.incrementCounter.get(now, guildId);
+      return row.ticket_counter;
+    });
+  }
+
+  countOpenTicketsByCreator(guildId, creatorId) {
+    const row = this.stmts.countOpenByCreator.get(guildId, creatorId);
+    return Number(row?.cnt || 0);
+  }
+
+  createTicket(ticketData) {
+    const now = Date.now();
+    const result = this.stmts.insertTicket.run(
+      ticketData.guildId,
+      ticketData.ticketNumber,
+      ticketData.channelId,
+      ticketData.mainMessageId || null,
+      ticketData.warningMessageId || null,
+      ticketData.creatorId,
+      ticketData.categoryType,
+      ticketData.fromMethod || null,
+      ticketData.toMethod || null,
+      ticketData.currencyCode || 'PLN',
+      ticketData.amountOriginalCents ?? ticketData.amountGrosze ?? null,
+      ticketData.amountGrosze ?? null,
+      ticketData.subject || null,
+      ticketData.details || null,
+      now,
+      now
+    );
+    return this.getTicketById(ticketData.guildId, Number(result.lastInsertRowid));
+  }
+
+  getTicketByChannel(guildId, channelId) {
+    return this.mapTicketRow(this.stmts.getTicketByChannel.get(guildId, channelId));
+  }
+
+  getTicketById(guildId, ticketId) {
+    return this.mapTicketRow(this.stmts.getTicketById.get(guildId, ticketId));
+  }
+
+  getPendingVouchTicketsByCreator(guildId, creatorId) {
+    return this.stmts.getPendingVouchTicketsByCreator
+      .all(guildId, creatorId)
+      .map((row) => this.mapTicketRow(row));
+  }
+
+  updateTicketMessages(guildId, ticketId, mainMessageId, warningMessageId) {
+    this.stmts.updateTicketMessages.run(mainMessageId, warningMessageId, Date.now(), guildId, ticketId);
+  }
+
+  setTicketStatus(guildId, ticketId, status) {
+    this.stmts.setTicketStatus.run(status, Date.now(), guildId, ticketId);
+  }
+
+  claimTicket(guildId, ticketId, sellerId) {
+    const now = Date.now();
+    const res = this.stmts.claimTicket.run(sellerId, now, now, guildId, ticketId);
+    return res.changes > 0;
+  }
+
+  unclaimTicket(guildId, ticketId) {
+    const res = this.stmts.unclaimTicket.run(Date.now(), guildId, ticketId);
+    return res.changes > 0;
+  }
+
+  completeTicket(guildId, ticketId, actorId) {
+    const now = Date.now();
+    const res = this.stmts.completeTicket.run(actorId, now, now, guildId, ticketId);
+    return res.changes > 0;
+  }
+
+  closeTicket(guildId, ticketId, actorId, reason = null) {
+    const now = Date.now();
+    const res = this.stmts.closeTicket.run(actorId, now, reason, now, guildId, ticketId);
+    return res.changes > 0;
+  }
+
+  updateTicketTransaction(guildId, ticketId, { fromMethod, toMethod, currencyCode, amountOriginalCents, amountGrosze }) {
+    const res = this.stmts.updateTicketTransaction.run(
+      fromMethod,
+      toMethod,
+      currencyCode || 'PLN',
+      amountOriginalCents,
+      amountGrosze,
+      Date.now(),
+      guildId,
+      ticketId
+    );
+    return res.changes > 0;
+  }
+
+  updateLastNotify(guildId, ticketId, timestamp = Date.now()) {
+    this.stmts.updateLastNotify.run(timestamp, timestamp, guildId, ticketId);
+  }
+
+  markVouchSent(guildId, ticketId) {
+    const res = this.stmts.markVouchSent.run(Date.now(), guildId, ticketId);
+    return res.changes > 0;
+  }
+
+  recoverStaleRaffles() {
+    const res = this.stmts.recoverStaleRaffles.run(Date.now());
+    return Number(res.changes || 0);
+  }
+
+  getSellerLimit(guildId, userId) {
+    const row = this.stmts.getSellerLimit.get(guildId, userId);
+    if (!row) return null;
+    return row.limit_grosze;
+  }
+
+  setSellerLimit(guildId, userId, limitGrosze, setBy) {
+    this.stmts.upsertSellerLimit.run(guildId, userId, limitGrosze, setBy, Date.now());
+  }
+
+  removeSellerLimit(guildId, userId) {
+    const res = this.stmts.deleteSellerLimit.run(guildId, userId);
+    return res.changes > 0;
+  }
+
+  listSellerLimits(guildId) {
+    return this.stmts.listSellerLimits.all(guildId).map((r) => ({
+      userId: r.user_id,
+      limitGrosze: r.limit_grosze,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  logAudit(guildId, ticketId, actorId, action, metadata = null) {
+    const json = metadata ? JSON.stringify(metadata) : null;
+    this.stmts.insertAuditLog.run(guildId, ticketId ?? null, actorId, action, json, Date.now());
+  }
+
+  getGuildStats(guildId) {
+    const row = this.stmts.getGuildStats.get(guildId);
+    return {
+      totalTickets: Number(row?.total_tickets || 0),
+      activeTickets: Number(row?.active_tickets || 0),
+      completedTickets: Number(row?.completed_tickets || 0),
+      vouchesCount: Number(row?.vouches_count || 0),
+      completedVolumeGrosze: Number(row?.completed_volume_grosze || 0),
+    };
+  }
+
+  getSellerStats(guildId, sellerId) {
+    const row = this.stmts.getSellerStats.get(guildId, sellerId, sellerId);
+    return {
+      completedCount: Number(row?.completed_count || 0),
+      vouchesCount: Number(row?.vouches_count || 0),
+      completedVolumeGrosze: Number(row?.completed_volume_grosze || 0),
+    };
+  }
+
+  getTopSellers(guildId) {
+    return this.stmts.getTopSellers.all(guildId).map((r) => ({
+      sellerId: r.seller_id,
+      completedCount: Number(r.completed_count || 0),
+      volumeGrosze: Number(r.volume_grosze || 0),
+    }));
+  }
+
+  getBlacklistEntry(guildId, userId) {
+    const row = this.stmts.getBlacklistEntry.get(guildId, userId);
+    if (!row) return null;
+    return {
+      userId: row.user_id,
+      reason: row.reason,
+      addedBy: row.added_by,
+      createdAt: row.created_at,
+    };
+  }
+
+  addBlacklist(guildId, userId, reason, addedBy) {
+    this.stmts.upsertBlacklist.run(guildId, userId, reason || null, addedBy, Date.now());
+  }
+
+  removeBlacklist(guildId, userId) {
+    const res = this.stmts.deleteBlacklist.run(guildId, userId);
+    return res.changes > 0;
+  }
+
+  listBlacklist(guildId) {
+    return this.stmts.listBlacklist.all(guildId).map((r) => ({
+      userId: r.user_id,
+      reason: r.reason,
+      addedBy: r.added_by,
+      createdAt: r.created_at,
+    }));
+  }
+
+  getMeta(key) {
+    const row = this.stmts.getMeta.get(key);
+    return row ? row.value : null;
+  }
+
+  setMeta(key, value) {
+    this.stmts.setMeta.run(key, String(value), Date.now());
+  }
+
+  upsertSeller(guildId, userId, { ltcAddress, limitGrosze, addedBy }) {
+    const now = Date.now();
+    this.runInTransaction(() => {
+      this.stmts.upsertSeller.run(guildId, userId, ltcAddress, limitGrosze, addedBy, now, now);
+      this.stmts.upsertSellerLimit.run(guildId, userId, limitGrosze, addedBy, now);
+    });
+    return this.getSeller(guildId, userId);
+  }
+
+  getSeller(guildId, userId) {
+    const row = this.stmts.getSeller.get(guildId, userId);
+    if (!row) return null;
+    return {
+      guildId: row.guild_id,
+      userId: row.user_id,
+      ltcAddress: row.ltc_address,
+      limitGrosze: row.limit_grosze,
+      addedBy: row.added_by,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  removeSeller(guildId, userId) {
+    return this.runInTransaction(() => {
+      const sRes = this.stmts.deleteSeller.run(guildId, userId);
+      const lRes = this.stmts.deleteSellerLimit.run(guildId, userId);
+      return sRes.changes > 0 || lRes.changes > 0;
+    });
+  }
+
+  listSellers(guildId) {
+    return this.stmts.listSellers.all(guildId).map((row) => ({
+      guildId: row.guild_id,
+      userId: row.user_id,
+      ltcAddress: row.ltc_address,
+      limitGrosze: row.limit_grosze,
+      addedBy: row.added_by,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  close() {
+    this.db.close();
+  }
+}
+
+module.exports = { TicketDatabase };
