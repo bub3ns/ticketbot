@@ -310,7 +310,7 @@ class TicketDatabase {
       markVouchSent: this.db.prepare(`
         UPDATE tickets
         SET vouch_sent = 1, updated_at = ?
-        WHERE guild_id = ? AND id = ? AND vouch_sent = 0
+        WHERE guild_id = ? AND id = ? AND status = 'COMPLETED' AND vouch_sent = 0
       `),
       recoverStaleRaffles: this.db.prepare(`
         UPDATE tickets

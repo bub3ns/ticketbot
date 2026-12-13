@@ -413,7 +413,13 @@ async function bootstrapFullServer({ guild, client, db, actorUser, replacePanels
     overwrites: legitCheckOverwrites,
     reason,
   });
-  if (legitCheckChan.created) channelsCreated.push(`#${legitCheckChan.channel.name}`);
+  if (legitCheckChan.created) {
+    channelsCreated.push(`#${legitCheckChan.channel.name}`);
+  } else {
+    await legitCheckChan.channel.permissionOverwrites
+      ?.edit(everyoneId, { SendMessages: false }, { reason })
+      .catch(() => {});
+  }
 
   // 3b. Kategorie i kanały panelowe: PROWIZJE oraz TICKET
   const feesCat = await ensureCategory(guild, 'PROWIZJE', publicReadOnlyOverwrites, reason);

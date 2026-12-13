@@ -48,7 +48,6 @@ const {
   matchesLegitCheckPattern,
 } = require('./ui');
 const { generateTranscriptAttachment } = require('./transcript');
-const { matchesGeneralLegitCheckFormat } = require('./legitCounter');
 const { findExistingChannelBySlug } = require('./serverSetup');
 
 class TicketService {
@@ -834,7 +833,7 @@ class TicketService {
       };
     }
 
-    if (ticket.status !== 'COMPLETED' && !ticket.completedAt) {
+    if (ticket.status !== 'COMPLETED') {
       return {
         ok: false,
         error: 'Wymiana musi najpierw zostać oznaczona jako zrealizowana.',
@@ -886,8 +885,8 @@ class TicketService {
 
     const lock = await this.locks.runExclusive(`vouch:${ticket.id}`, async () => {
       const fresh = this.db.getTicketById(ticket.guildId, ticket.id);
-      if (!fresh || fresh.vouchSent) {
-        return { ok: false, error: 'Legit Check dla tego ticketa został już wystawiony.' };
+      if (!fresh || fresh.status !== 'COMPLETED' || fresh.vouchSent) {
+        return { ok: false, error: 'Legit Check dla tego ticketa nie jest dostępny lub został już wystawiony.' };
       }
 
       const realizatorId = fresh.claimedBy || fresh.completedBy;
@@ -1094,9 +1093,10 @@ class TicketService {
 
   /**
    * Nasłuchuje wiadomości na kanale #legit-check (Events.MessageCreate):
-   * - Zwykły użytkownik może wysłać WYŁĄCZNIE dokładny wzór swojej zakończonej wymiany!
-   * - Każdą inną wiadomość bot usuwa i podpowiada (na 8s) poprawny wzór.
-   * - Po poprawnym wystawieniu wzoru bot oznacza vouch_sent = 1, reaguje :success: i automatycznie zamyka kanał ticketa!
+   * - Wyłącznie klient ze ZREALIZOWANYM ticketem (status = 'COMPLETED' i vouch_sent = 0) może wysłać dokładny wzór swojej wymiany!
+   * - Bez zrealizowanego ticketa każda wiadomość (w tym nawet poprawny wzór "+rep ...") jest natychmiast usuwana dla każdego, bez odświeżania panelu i bez zliczania.
+   * - Błędnie wpisany wzór "+rep" od osoby ze zrealizowanym ticketem jest usuwany, a poprawny wzór wysyłany wyłącznie na PV (DM).
+   * - Po poprawnym wystawieniu wzoru bot oznacza vouch_sent = 1, reaguje :success:, aktualizuje licznik i automatycznie zamyka kanał ticketa!
    */
   async handleLegitCheckMessage(message) {
     if (!message || !message.guild || message.author?.bot || message.webhookId) return;
@@ -1107,30 +1107,20 @@ class TicketService {
       return;
     }
 
-    const trimmedContent = String(message.content || '').trim();
-    const startsWithRep = /^\+rep\b/i.test(trimmedContent);
-
-    // 1. Zwykła wiadomość (niezaczynająca się od +rep, np. "ss", "sdjasdsajd") -> natychmiastowe ciche usunięcie dla KAŻDEGO (w tym Admina), bez odświeżania panelu!
-    if (!startsWithRep) {
+    // 1. Brak zrealizowanego ticketa oczekującego na Legit Check (brak ticketa, ticket otwarty/przejęty/zamknięty lub opinia już wystawiona):
+    //    -> natychmiastowe ciche usunięcie KAŻDEJ wiadomości (nawet pasującej do wzoru "+rep ..."), bez odświeżania panelu i bez zliczania!
+    const pendingTickets = this.db.getPendingVouchTicketsByCreator(guild.id, message.author.id);
+    if (pendingTickets.length === 0) {
       await message.delete().catch(() => { });
+      await this.revokeLegitCheckWriteAccessIfDone(guild, guildConfig, message.author.id);
       return;
     }
 
-    // 2. Wiadomość +rep od osoby bez oczekującego ticketa w bazie:
-    //    - jeśli pasuje do ścisłego wzoru (+rep @realizator wymiana <kwota> <Z CZEGO> na <NA CO> z poprawnymi metodami) -> zostawiamy, reagujemy :success:, zliczamy i odświeżamy wzór!
-    //    - jeśli NIE pasuje do wzoru -> natychmiastowe ciche usunięcie!
-    const pendingTickets = this.db.getPendingVouchTicketsByCreator(guild.id, message.author.id);
-    if (pendingTickets.length === 0) {
-      if (matchesGeneralLegitCheckFormat(trimmedContent)) {
-        const em = createEmojiResolver(guild);
-        const reactEmoji = em.uiComp('success');
-        await message.react(typeof reactEmoji === 'string' ? reactEmoji : reactEmoji.id).catch(() => {
-          message.react('✅').catch(() => { });
-        });
-        await this.refreshLegitCheckStickyMessage(message.channel, guildConfig);
-        await this.legitCounter?.recordVouch(message.channel);
-        return;
-      }
+    const trimmedContent = String(message.content || '').trim();
+    const startsWithRep = /^\+rep\b/i.test(trimmedContent);
+
+    // 2. Zwykła wiadomość (niezaczynająca się od +rep, np. "ss", "sdjasdsajd") -> natychmiastowe ciche usunięcie, bez odświeżania panelu!
+    if (!startsWithRep) {
       await message.delete().catch(() => { });
       return;
     }
@@ -1310,8 +1300,8 @@ class TicketService {
 
     const lock = await this.locks.runExclusive(`vouch:${matchedTicket.id}`, async () => {
       const fresh = this.db.getTicketById(guild.id, matchedTicket.id);
-      if (!fresh || fresh.vouchSent) {
-        return { ok: false, error: 'Legit Check dla tego ticketa został już wystawiony.' };
+      if (!fresh || fresh.status !== 'COMPLETED' || fresh.vouchSent) {
+        return { ok: false, error: 'Legit Check dla tego ticketa nie jest dostępny lub został już wystawiony.' };
       }
 
       const realizatorId = fresh.claimedBy || fresh.completedBy;
@@ -1596,6 +1586,9 @@ class TicketService {
       guild.channels.cache.get(guildConfig.legitCheckChannelId) ||
       (await guild.channels.fetch(guildConfig.legitCheckChannelId).catch(() => null));
     if (!legitCh || !legitCh.permissionOverwrites) return;
+    if (legitCh.permissionOverwrites.cache && !legitCh.permissionOverwrites.cache.has(userId)) {
+      return;
+    }
     await legitCh.permissionOverwrites.delete(userId).catch(() => { });
   }
 

@@ -1119,3 +1119,145 @@ test('Support ticket uses Zgłaszający + Oczekuje na moderatora and claims dire
     db.close();
   }
 });
+
+test('Legit Check channel strictly rejects +rep patterns unless user has a COMPLETED ticket awaiting vouch', async () => {
+  const { TicketDatabase } = require('../src/db/database');
+  const { TicketService } = require('../src/services/ticketService');
+  const { KeyedLock } = require('../src/security/rateLimit');
+  const { RaffleManager } = require('../src/services/raffle');
+
+  const db = new TicketDatabase(':memory:');
+  try {
+    const guildId = '111111111111111111';
+    const legitChannelId = '222222222222222222';
+    const clientId = '333333333333333333';
+    const sellerId = '444444444444444444';
+
+    db.updateGuildConfig(guildId, { legitCheckChannelId: legitChannelId });
+
+    const overwritesDeleted = [];
+    const legitChannel = {
+      id: legitChannelId,
+      isTextBased: () => true,
+      permissionOverwrites: {
+        cache: new Map([[clientId, {}]]),
+        delete: async (uid) => {
+          overwritesDeleted.push(uid);
+          legitChannel.permissionOverwrites.cache.delete(uid);
+        },
+      },
+      messages: { fetch: async () => new Map() },
+      send: async () => ({ id: 'sticky-msg' }),
+    };
+    const fakeGuild = {
+      id: guildId,
+      name: 'Test Guild',
+      channels: {
+        cache: new Map([[legitChannelId, legitChannel]]),
+        fetch: async (id) => (id === legitChannelId ? legitChannel : null),
+      },
+      emojis: { cache: new Map() },
+      roles: { everyone: { id: guildId }, cache: new Map() },
+    };
+    legitChannel.guild = fakeGuild;
+
+    let recordedVouches = 0;
+    const svc = new TicketService({
+      client: { user: { id: '999999999999999999' }, users: { fetch: async () => null } },
+      db,
+      logger: { warn: () => {}, error: () => {}, info: () => {} },
+      locks: new KeyedLock(),
+      raffleManager: new RaffleManager({ db, logger: { warn: () => {}, error: () => {} } }),
+      legitCounter: {
+        recordVouch: async () => {
+          recordedVouches += 1;
+        },
+      },
+    });
+
+    const validPattern = `+rep <@${sellerId}> wymiana 100.00 PLN BLIK na PAYPAL`;
+
+    const makeMsg = (content, authorId = clientId) => {
+      const state = { deleted: false, reactions: [], dms: [] };
+      return {
+        state,
+        msg: {
+          id: `msg-${Math.random()}`,
+          guild: fakeGuild,
+          channel: legitChannel,
+          channelId: legitChannelId,
+          content,
+          webhookId: null,
+          author: {
+            id: authorId,
+            bot: false,
+            send: async (payload) => state.dms.push(payload),
+          },
+          delete: async () => {
+            state.deleted = true;
+          },
+          react: async (emoji) => {
+            state.reactions.push(emoji);
+          },
+        },
+      };
+    };
+
+    // 1. No ticket at all -> even valid +rep pattern MUST be deleted (no reaction, no vouch count)
+    const noTicket = makeMsg(validPattern);
+    await svc.handleLegitCheckMessage(noTicket.msg);
+    assert.equal(noTicket.state.deleted, true);
+    assert.equal(noTicket.state.reactions.length, 0);
+    assert.equal(recordedVouches, 0);
+    assert.deepEqual(overwritesDeleted, [clientId]);
+
+    // 2. Ticket exists but is OPEN (not realized) -> valid +rep pattern MUST be deleted
+    const ticket = db.createTicket({
+      guildId,
+      ticketNumber: 1,
+      channelId: '555555555555555555',
+      creatorId: clientId,
+      categoryType: 'exchange',
+      fromMethod: 'blik',
+      toMethod: 'paypal',
+      currencyCode: 'PLN',
+      amountOriginalCents: 10000,
+      amountGrosze: 10000,
+    });
+    const openAttempt = makeMsg(validPattern);
+    await svc.handleLegitCheckMessage(openAttempt.msg);
+    assert.equal(openAttempt.state.deleted, true);
+    assert.equal(openAttempt.state.reactions.length, 0);
+    assert.equal(recordedVouches, 0);
+
+    // 3. Ticket is CLAIMED (still not realized) -> valid +rep pattern MUST be deleted
+    assert.equal(db.claimTicket(guildId, ticket.id, sellerId), true);
+    const claimedAttempt = makeMsg(validPattern);
+    await svc.handleLegitCheckMessage(claimedAttempt.msg);
+    assert.equal(claimedAttempt.state.deleted, true);
+    assert.equal(claimedAttempt.state.reactions.length, 0);
+    assert.equal(recordedVouches, 0);
+    // DB guard also blocks markVouchSent before COMPLETED
+    assert.equal(db.markVouchSent(guildId, ticket.id), false);
+
+    // 4. Ticket is COMPLETED -> exact +rep pattern IS accepted, reacted, counted, and ticket auto-closed
+    assert.equal(db.completeTicket(guildId, ticket.id, sellerId), true);
+    const completedAttempt = makeMsg(validPattern);
+    await svc.handleLegitCheckMessage(completedAttempt.msg);
+    assert.equal(completedAttempt.state.deleted, false);
+    assert.equal(completedAttempt.state.reactions.length, 1);
+    assert.equal(recordedVouches, 1);
+    const closedTicket = db.getTicketById(guildId, ticket.id);
+    assert.equal(closedTicket.vouchSent, true);
+    assert.equal(closedTicket.status, 'CLOSED');
+
+    // 5. After vouch / close -> sending +rep pattern again MUST be deleted
+    const repeatAttempt = makeMsg(validPattern);
+    await svc.handleLegitCheckMessage(repeatAttempt.msg);
+    assert.equal(repeatAttempt.state.deleted, true);
+    assert.equal(repeatAttempt.state.reactions.length, 0);
+    assert.equal(recordedVouches, 1);
+  } finally {
+    db.close();
+  }
+});
