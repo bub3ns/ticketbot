@@ -8,6 +8,7 @@ const {
   Client,
   Events,
   GatewayIntentBits,
+  Partials,
 } = require('discord.js');
 const { BRAND } = require('../config/defaults');
 const { loadEnv } = require('./config/env');
@@ -16,6 +17,8 @@ const { acquireSingleInstanceLock } = require('./security/singleInstance');
 const { TicketDatabase } = require('./db/database');
 const { RateLimiter, KeyedLock } = require('./security/rateLimit');
 const { RaffleManager } = require('./services/raffle');
+const { LegitCheckCounter } = require('./services/legitCounter');
+const { ReviewsCounter } = require('./services/reviewsCounter');
 const { TicketService } = require('./services/ticketService');
 const { DEFAULT_AVATAR_PATH, DEFAULT_BANNER_PATH } = require('./services/ui');
 const { createInteractionHandler } = require('./handlers/interactionHandler');
@@ -78,7 +81,7 @@ async function main() {
     logger.warn(`Przywrócono ${recovered} zawieszonych losowań po restarcie do stanu OPEN.`);
   }
 
-  const intents = [
+  const baseIntents = [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.GuildExpressions,
@@ -88,43 +91,15 @@ async function main() {
   const wantMessageContent =
     String(process.env.ENABLE_MESSAGE_CONTENT_INTENT || 'true').toLowerCase() !== 'false';
   if (wantMessageContent) {
-    intents.push(GatewayIntentBits.MessageContent);
+    baseIntents.push(GatewayIntentBits.MessageContent);
   }
-
-  const client = new Client({
-    intents,
-    allowedMentions: { parse: [], repliedUser: false },
-  });
+  const wantGuildMembers =
+    String(process.env.ENABLE_GUILD_MEMBERS_INTENT || 'true').toLowerCase() !== 'false';
 
   const rateLimiter = new RateLimiter({ maxBuckets: 10_000 });
   const locks = new KeyedLock();
-
-  let ticketService;
-  const raffleManager = new RaffleManager({
-    db,
-    logger,
-    onWinnerSelected: async (payload) => {
-      await ticketService.handleClaimWinner(payload);
-    },
-  });
-
-  ticketService = new TicketService({
-    client,
-    db,
-    logger,
-    locks,
-    raffleManager,
-  });
-
-  const handleInteraction = createInteractionHandler({
-    client,
-    db,
-    logger,
-    rateLimiter,
-    locks,
-    raffleManager,
-    ticketService,
-  });
+  const legitCounter = new LegitCheckCounter({ db, logger });
+  const reviewsCounter = new ReviewsCounter({ db, logger });
 
   // Okresowe czyszczenie pamięci rate limitera
   const pruneInterval = setInterval(() => {
@@ -132,58 +107,146 @@ async function main() {
   }, 5 * 60 * 1000);
   if (typeof pruneInterval.unref === 'function') pruneInterval.unref();
 
-  client.once(Events.ClientReady, async (readyClient) => {
-    logger.info(`Zalogowano jako ${readyClient.user.tag} (ID: ${readyClient.user.id}) | Serwery: ${readyClient.guilds.cache.size}`);
+  let activeClient = null;
+  let activeRaffleManager = null;
 
-    readyClient.user.setPresence({
-      status: 'online',
-      activities: [{ name: BRAND.PRESENCE_TEXT, type: ActivityType.Watching }],
+  function createConfiguredClient(intents) {
+    const client = new Client({
+      intents,
+      partials: [Partials.Message, Partials.Channel],
+      allowedMentions: { parse: [], repliedUser: false },
     });
 
-    await syncBotProfileAssets(readyClient, db, logger);
+    reviewsCounter.client = client;
 
-    try {
-      await deployCommands(env, logger);
-    } catch (err) {
-      logger.error('Nie udało się automatycznie zsynchronizować komend slash:', err);
-    }
-  });
-
-  client.on(Events.InteractionCreate, (interaction) => {
-    handleInteraction(interaction).catch((err) => {
-      logger.error('Krytyczny błąd routera interakcji:', err);
+    let ticketService;
+    const raffleManager = new RaffleManager({
+      db,
+      logger,
+      onWinnerSelected: async (payload) => {
+        await ticketService.handleClaimWinner(payload);
+      },
     });
-  });
 
-  // Nasłuch na kanale #legit-check: weryfikuje dokładny wzór +rep i automatycznie zamyka ticket
-  client.on(Events.MessageCreate, (message) => {
-    ticketService.handleLegitCheckMessage(message).catch((err) => {
-      logger.error('Błąd obsługi wiadomości na #legit-check:', err);
+    ticketService = new TicketService({
+      client,
+      db,
+      logger,
+      locks,
+      raffleManager,
+      legitCounter,
+      reviewsCounter,
     });
-  });
 
-  // Jeśli kanał ticketa zostanie usunięty ręcznie przez moderatora, oznacz ticket jako CLOSED i zatrzymaj losowanie
-  client.on(Events.ChannelDelete, (channel) => {
-    if (!channel.guildId) return;
-    try {
-      const ticket = db.getTicketByChannel(channel.guildId, channel.id);
-      if (ticket && ticket.status !== 'CLOSED') {
-        raffleManager.cancelRaffle(ticket.id);
-        db.closeTicket(channel.guildId, ticket.id, 'manual-delete', 'Kanał został usunięty ręcznie');
-        logger.info(`Ticket #${ticket.ticketNumber} oznaczony jako CLOSED (kanał usunięty ręcznie).`);
+    const handleInteraction = createInteractionHandler({
+      client,
+      db,
+      logger,
+      rateLimiter,
+      locks,
+      raffleManager,
+      ticketService,
+      legitCounter,
+      reviewsCounter,
+    });
+
+    client.once(Events.ClientReady, async (readyClient) => {
+      logger.info(`Zalogowano jako ${readyClient.user.tag} (ID: ${readyClient.user.id}) | Serwery: ${readyClient.guilds.cache.size}`);
+
+      readyClient.user.setPresence({
+        status: 'online',
+        activities: [{ name: BRAND.PRESENCE_TEXT, type: ActivityType.Watching }],
+      });
+
+      await syncBotProfileAssets(readyClient, db, logger);
+
+      try {
+        await deployCommands(env, logger);
+      } catch (err) {
+        logger.error('Nie udało się automatycznie zsynchronizować komend slash:', err);
       }
-    } catch (err) {
-      logger.error('Błąd obsługi zdarzenia ChannelDelete:', err);
-    }
-  });
 
-  client.on(Events.Error, (err) => {
-    logger.error('Błąd klienta Discord:', err);
-  });
+      // Zsynchronizuj automatyczne liczniki w nazwach kanałów #legit-check oraz #opinie i podepnij #powitalnia
+      for (const guild of readyClient.guilds.cache.values()) {
+        legitCounter.syncGuild(guild).catch((err) => {
+          logger.warn(`Błąd początkowej synchronizacji licznika Legit Check dla ${guild.id}:`, err.message);
+        });
+        reviewsCounter.syncGuild(guild).catch((err) => {
+          logger.warn(`Błąd początkowej synchronizacji licznika opinii dla ${guild.id}:`, err.message);
+        });
+        ticketService.resolveWelcomeChannel(guild).catch(() => {});
+      }
+    });
 
-  client.on(Events.ShardError, (err) => {
-    logger.error('Błąd shardu Discord:', err);
-  });
+    client.on(Events.GuildMemberAdd, (member) => {
+      ticketService.handleGuildMemberAdd(member).catch((err) => {
+        logger.error('Błąd obsługi powitania nowego członka (GuildMemberAdd):', err);
+      });
+    });
+
+    client.on(Events.InteractionCreate, (interaction) => {
+      handleInteraction(interaction).catch((err) => {
+        logger.error('Krytyczny błąd routera interakcji:', err);
+      });
+    });
+
+    // Nasłuch na kanale #legit-check: weryfikuje dokładny wzór +rep i automatycznie zamyka ticket
+    client.on(Events.MessageCreate, (message) => {
+      ticketService.handleLegitCheckMessage(message).catch((err) => {
+        logger.error('Błąd obsługi wiadomości na #legit-check:', err);
+      });
+    });
+
+    // Aktualizuj liczniki #legit-check oraz #opinie po usunięciu wiadomości (także starych/niezcache'owanych)
+    client.on(Events.MessageDelete, (message) => {
+      if (!message?.guildId) return;
+      const guild = message.guild || client.guilds.cache.get(message.guildId);
+      const channel = message.channel || guild?.channels.cache.get(message.channelId);
+      if (!channel) return;
+      legitCounter.handleDeletedMessages(channel, [message]).catch((err) => {
+        logger.warn('Błąd aktualizacji licznika po usunięciu wiadomości na #legit-check:', err.message);
+      });
+      reviewsCounter.handleDeletedMessages(channel, [message]).catch((err) => {
+        logger.warn('Błąd aktualizacji licznika po usunięciu wiadomości na #opinie:', err.message);
+      });
+    });
+
+    client.on(Events.MessageBulkDelete, (messages, channel) => {
+      if (!channel?.guild) return;
+      const list = Array.from(messages.values());
+      legitCounter.handleDeletedMessages(channel, list).catch((err) => {
+        logger.warn('Błąd aktualizacji licznika po masowym usunięciu wiadomości na #legit-check:', err.message);
+      });
+      reviewsCounter.handleDeletedMessages(channel, list).catch((err) => {
+        logger.warn('Błąd aktualizacji licznika po masowym usunięciu wiadomości na #opinie:', err.message);
+      });
+    });
+
+    // Jeśli kanał ticketa zostanie usunięty ręcznie przez moderatora, oznacz ticket jako CLOSED i zatrzymaj losowanie
+    client.on(Events.ChannelDelete, (channel) => {
+      if (!channel.guildId) return;
+      try {
+        const ticket = db.getTicketByChannel(channel.guildId, channel.id);
+        if (ticket && ticket.status !== 'CLOSED') {
+          raffleManager.cancelRaffle(ticket.id);
+          db.closeTicket(channel.guildId, ticket.id, 'manual-delete', 'Kanał został usunięty ręcznie');
+          logger.info(`Ticket #${ticket.ticketNumber} oznaczony jako CLOSED (kanał usunięty ręcznie).`);
+        }
+      } catch (err) {
+        logger.error('Błąd obsługi zdarzenia ChannelDelete:', err);
+      }
+    });
+
+    client.on(Events.Error, (err) => {
+      logger.error('Błąd klienta Discord:', err);
+    });
+
+    client.on(Events.ShardError, (err) => {
+      logger.error('Błąd shardu Discord:', err);
+    });
+
+    return { client, raffleManager };
+  }
 
   let shuttingDown = false;
   async function shutdown(signal) {
@@ -191,9 +254,11 @@ async function main() {
     shuttingDown = true;
     logger.info(`Otrzymano sygnał ${signal} — bezpieczne zamykanie bota...`);
     clearInterval(pruneInterval);
-    raffleManager.shutdown();
+    activeRaffleManager?.shutdown();
+    legitCounter.shutdown();
+    reviewsCounter.shutdown();
     try {
-      await client.destroy();
+      await activeClient?.destroy();
     } catch {
       // ignore
     }
@@ -215,7 +280,30 @@ async function main() {
     logger.error('Uncaught Exception:', err);
   });
 
-  await client.login(env.token);
+  const initialIntents = wantGuildMembers
+    ? [...baseIntents, GatewayIntentBits.GuildMembers]
+    : baseIntents;
+
+  let bundle = createConfiguredClient(initialIntents);
+  activeClient = bundle.client;
+  activeRaffleManager = bundle.raffleManager;
+
+  try {
+    await activeClient.login(env.token);
+  } catch (err) {
+    if (wantGuildMembers && /disallowed intents/i.test(String(err?.message || ''))) {
+      logger.warn(
+        'Server Members Intent (GuildMembers) jest wyłączony w Discord Developer Portal — uruchamiam bota w trybie bez automatycznego powitania. Włącz "Server Members Intent" w zakładce Bot, aby aktywować automatyczny welcomer na #powitalnia!'
+      );
+      await activeClient.destroy().catch(() => {});
+      bundle = createConfiguredClient(baseIntents);
+      activeClient = bundle.client;
+      activeRaffleManager = bundle.raffleManager;
+      await activeClient.login(env.token);
+    } else {
+      throw err;
+    }
+  }
 }
 
 main().catch((err) => {

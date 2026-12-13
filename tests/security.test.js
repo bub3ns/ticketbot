@@ -443,8 +443,13 @@ test('serverSetup listIconFiles discovers all 23 icons in src/assets and normali
   assert.equal(normalizeEmojiName('litecoin.png'), 'litecoin');
 
   const icons = listIconFiles();
-  assert.equal(icons.length, 23);
+  assert.equal(icons.length, 28);
   assert.equal(icons.some((i) => i.emojiName === 'success'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'user'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'exchanger'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'welcome'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'members'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'heart'), true);
   assert.equal(icons.some((i) => i.emojiName === 'blik'), true);
   assert.equal(icons.some((i) => i.emojiName === 'ZEN'), true);
   assert.equal(icons.some((i) => i.emojiName === 'litecoin'), true);
@@ -740,4 +745,251 @@ test('hideChannelFromOtherSellers denies ViewChannel for all limit roles and Rea
   assert.deepEqual(edited.get('2999'), { ViewChannel: false, SendMessages: false });
   // Admin role is NOT hidden
   assert.equal(edited.has('9000'), false);
+});
+
+test('serverSetup matches decorated Polish/emoji channel names and prefers oldest original channel', () => {
+  const {
+    normalizeDiscordSlug,
+    matchesDiscordSlug,
+    findExistingChannelBySlug,
+  } = require('../src/services/serverSetup');
+  const { ChannelType } = require('discord.js');
+
+  assert.equal(normalizeDiscordSlug('｜📩・stwórz・ticket'), 'stworz-ticket');
+  assert.equal(normalizeDiscordSlug('｜🧮・oblicz・prowizję'), 'oblicz-prowizje');
+  assert.equal(normalizeDiscordSlug('｜✅・legit・check'), 'legit-check');
+  assert.equal(normalizeDiscordSlug('× 🛡️ ・ ZAUFANIE'), 'zaufanie');
+  assert.equal(matchesDiscordSlug('x 🛡️ ・ ZAUFANIE', 'ZAUFANIE'), true);
+  assert.equal(matchesDiscordSlug('｜📋・lista・prowizji', 'lista-prowizji'), true);
+  assert.equal(matchesDiscordSlug('chat', 'ticket'), false);
+
+  const mockGuild = {
+    channels: {
+      cache: new Map([
+        ['1581681340326350969', { id: '1581681340326350969', type: ChannelType.GuildText, name: 'legit-check' }],
+        ['1581376634341171111', { id: '1581376634341171111', type: ChannelType.GuildText, name: '｜✅・legit・check' }],
+      ]),
+    },
+  };
+  const found = findExistingChannelBySlug(mockGuild, ChannelType.GuildText, 'legit-check');
+  assert.equal(found?.id, '1581376634341171111');
+});
+
+test('LegitCheckCounter formats channel names with →count, preserves slug matching, and counts +rep vouches accurately', () => {
+  const {
+    stripCounterSuffix,
+    formatLegitCounterChannelName,
+    isCountableLegitCheckMessage,
+    matchesGeneralLegitCheckFormat,
+  } = require('../src/services/legitCounter');
+  const { normalizeDiscordSlug, matchesDiscordSlug } = require('../src/services/serverSetup');
+
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @bub3ns wymiana 100.00 PLN BLIK na LTC'), true);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep <@123456789012345678> wymiana 100 BLIK na LTC'), true);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @seba wymiana 100zł BLIK na PAYPAL'), true);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @Świąteczny seba wymiana 50 zl PSC na SKRILL'), true);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep <@123456789012345678> wymiana 20.50 EUR PSC BEZ PARAGONU na REVOLUT'), true);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @seba wymiana 200 PLN KOD BLIK na ZEN'), true);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @seba wymiana 300 PLN MYPSC na CRYPTO'), true);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @seba wymiana 100 USD BTC na SOL'), true);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @seba wymiana 100 EUR ETH na BLIK'), true);
+  assert.equal(matchesGeneralLegitCheckFormat('ss'), false);
+  assert.equal(matchesGeneralLegitCheckFormat('sdjasdsajd'), false);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @nick bez wzoru'), false);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @nick wymiana 100'), false);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @nick wymiana 100 PLN sadsad na asdasd'), false);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @nick wymiana 100 PLN BLIK na BLIK'), false);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @nick wymiana 0 PLN BLIK na LTC'), false);
+
+  assert.equal(stripCounterSuffix('｜✅・legit・check→207643'), '｜✅・legit・check');
+  assert.equal(formatLegitCounterChannelName('｜✅・legit・check', 0), '｜✅・legit・check→0');
+  assert.equal(formatLegitCounterChannelName('｜✅・legit・check→14', 15), '｜✅・legit・check→15');
+  assert.equal(normalizeDiscordSlug('｜✅・legit・check→207643'), 'legit-check');
+  assert.equal(matchesDiscordSlug('｜✅・legit・check→207643', 'legit-check'), true);
+
+  // Valid manual user +rep
+  assert.equal(
+    isCountableLegitCheckMessage({
+      author: { bot: false },
+      webhookId: null,
+      content: '+rep <@123456789012345678> wymiana 100.00 PLN BLIK na LTC',
+    }),
+    true
+  );
+  // Valid webhook auto-vouch
+  assert.equal(
+    isCountableLegitCheckMessage({
+      author: { bot: true },
+      webhookId: '999999999999999999',
+      content: '+rep <@123456789012345678> wymiana 15.00 PLN BLIK na PAYPAL',
+    }),
+    true
+  );
+  // Bot sticky panel (not a webhook, empty content) -> ignored
+  assert.equal(
+    isCountableLegitCheckMessage({
+      author: { bot: true },
+      webhookId: null,
+      content: '+rep przykład',
+    }),
+    false
+  );
+  // Random chatter -> ignored
+  assert.equal(
+    isCountableLegitCheckMessage({
+      author: { bot: false },
+      webhookId: null,
+      content: 'siema jak to dziala',
+    }),
+    false
+  );
+});
+
+test('Review system: trigger reason, DM prompt, 1-5 star modal, published card, and DB deduplication', () => {
+  const {
+    isExchangeCompletedReason,
+    formatStars,
+    buildReviewPromptDmPayload,
+    buildReviewModal,
+    buildPublishedReviewPayload,
+  } = require('../src/services/ui');
+  const { TicketDatabase } = require('../src/db/database');
+
+  assert.equal(isExchangeCompletedReason('Wymiana Zrealizowana'), true);
+  assert.equal(isExchangeCompletedReason('  wymiana   zrealizowana '), true);
+  assert.equal(isExchangeCompletedReason('Brak odpowiedzi'), false);
+  assert.equal(isExchangeCompletedReason('Rezygnacja'), false);
+  assert.equal(formatStars(5), '⭐⭐⭐⭐⭐');
+  assert.equal(formatStars(3), '⭐⭐⭐☆☆');
+
+  const ticket = {
+    id: 42,
+    guildId: '1581364923915698242',
+    ticketNumber: 7,
+    creatorId: '111111111111111111',
+    claimedBy: '222222222222222222',
+    fromMethod: 'blik',
+    toMethod: 'ltc',
+    currencyCode: 'PLN',
+    amountOriginalCents: 10000,
+    closeReason: 'Wymiana Zrealizowana',
+  };
+
+  const dmPrompt = buildReviewPromptDmPayload({
+    guildName: 'Test Guild',
+    ticket,
+    exchangerId: '222222222222222222',
+    exchangerLabel: 'ExchangerNick',
+  });
+  assert.equal(dmPrompt.embeds.length, 1);
+  assert.equal(dmPrompt.components.length, 1);
+  const btnJson = dmPrompt.components[0].toJSON().components[0];
+  assert.equal(btnJson.custom_id, 'review:open:1581364923915698242:42');
+
+  const modalJson = buildReviewModal('1581364923915698242', 42).toJSON();
+  assert.equal(modalJson.custom_id, 'review:submit:1581364923915698242:42');
+  assert.equal(modalJson.components.length, 4);
+
+  const published = buildPublishedReviewPayload({
+    ticket,
+    authorUser: { id: '111111111111111111', username: 'KlientTest' },
+    exchangerUser: { id: '222222222222222222', username: 'ExchangerTest' },
+    exchangerId: '222222222222222222',
+    speedRating: 5,
+    flowRating: 4,
+    executionRating: 5,
+    comment: 'Super szybka wymiana!',
+  });
+  const cardStr = JSON.stringify(published.components[0].toJSON());
+  assert.ok(cardStr.includes('Twórca opinii'));
+  assert.ok(cardStr.includes('Nick exchangera'));
+  assert.ok(cardStr.includes('Czas realizacji'));
+  assert.ok(cardStr.includes('Przebieg transakcji'));
+  assert.ok(cardStr.includes('Realizacja wymiany'));
+  assert.ok(cardStr.includes('Super szybka wymiana!'));
+
+  // DB storage + duplicate prevention
+  const db = new TicketDatabase(':memory:');
+  try {
+    const updatedCfg = db.updateGuildConfig('1581364923915698242', { reviewsChannelId: '333333333333333333' });
+    assert.equal(updatedCfg.reviewsChannelId, '333333333333333333');
+
+    const first = db.createTicketReview({
+      guildId: '1581364923915698242',
+      ticketId: 42,
+      ticketNumber: 7,
+      authorId: '111111111111111111',
+      exchangerId: '222222222222222222',
+      speedRating: 5,
+      flowRating: 4,
+      executionRating: 5,
+      comment: 'Polecam!',
+      messageId: '444444444444444444',
+      channelId: '333333333333333333',
+    });
+    assert.ok(first);
+    assert.equal(first.speedRating, 5);
+    assert.equal(first.comment, 'Polecam!');
+
+    const duplicate = db.createTicketReview({
+      guildId: '1581364923915698242',
+      ticketId: 42,
+      ticketNumber: 7,
+      authorId: '111111111111111111',
+      exchangerId: '222222222222222222',
+      speedRating: 1,
+      flowRating: 1,
+      executionRating: 1,
+    });
+    assert.equal(duplicate, null);
+  } finally {
+    db.close();
+  }
+
+  // ReviewsCounter formatting + message detection
+  const {
+    formatReviewsCounterChannelName,
+    isCountableReviewMessage,
+  } = require('../src/services/reviewsCounter');
+
+  assert.equal(formatReviewsCounterChannelName('｜⭐・opinie', 0), '｜⭐・opinie→0');
+  assert.equal(formatReviewsCounterChannelName('｜⭐・opinie→3', 4), '｜⭐・opinie→4');
+  assert.equal(
+    isCountableReviewMessage(
+      { author: { id: '999', bot: true }, components: published.components },
+      '999'
+    ),
+    true
+  );
+  assert.equal(
+    isCountableReviewMessage(
+      { author: { id: '111', bot: false }, content: 'hej', components: [] },
+      '999'
+    ),
+    false
+  );
+});
+
+test('Welcomer builds clean Components V2 card without images with member count and server name', () => {
+  const { buildWelcomeCardPayload } = require('../src/services/ui');
+  const payload = buildWelcomeCardPayload({
+    user: { id: '555555555555555555', username: 'NowyGracz' },
+    guild: { name: 'Moja Wymiana', memberCount: 43 },
+  });
+  const json = payload.components[0].toJSON();
+  const str = JSON.stringify(json);
+  assert.ok(str.includes('Witamy'));
+  assert.ok(str.includes('<@555555555555555555>'));
+  assert.ok(str.includes('Moja Wymiana'));
+  assert.ok(str.includes('42'));
+  assert.ok(str.includes('Mamy nadzieję'));
+  // Explicit memberNumber override works
+  const explicitPayload = buildWelcomeCardPayload({
+    user: { id: '555555555555555555', username: 'NowyGracz' },
+    guild: { name: 'Moja Wymiana', memberCount: 5 },
+    memberNumber: 3,
+  });
+  assert.ok(JSON.stringify(explicitPayload.components[0].toJSON()).includes('**3** członkiem'));
+  // Ensure no MediaGallery (type 12) images exist
+  assert.equal(json.components.some((c) => c.type === 12), false);
 });

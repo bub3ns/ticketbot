@@ -86,11 +86,17 @@ function listIconFiles(assetsDir = SRC_ASSETS_DIR) {
 }
 
 /**
- * Wgrywa brakujące ikony z src/assets jako customowe emoji na serwer Discord.
+ * Wgrywa brakujące (lub przy replaceExisting=true podmienia istniejące) ikony z src/assets jako customowe emoji na serwer Discord.
  */
-async function uploadServerIconsFromAssets(guild, actorTag = 'Setup', assetsDir = SRC_ASSETS_DIR) {
+async function uploadServerIconsFromAssets(
+  guild,
+  actorTag = 'Setup',
+  assetsDir = SRC_ASSETS_DIR,
+  { replaceExisting = false } = {}
+) {
   const report = {
     uploaded: [],
+    replaced: [],
     skipped: [],
     failed: [],
     missingPermission: false,
@@ -100,7 +106,7 @@ async function uploadServerIconsFromAssets(guild, actorTag = 'Setup', assetsDir 
   const botMember = guild.members.me || (await guild.members.fetchMe().catch(() => null));
   const canManageExpressions =
     botMember?.permissions.has(PermissionFlagsBits.ManageGuildExpressions) ||
-    botMember?.permissions.has(PermissionFlagsBits.CreateGuildExpressions) ||
+    (!replaceExisting && botMember?.permissions.has(PermissionFlagsBits.CreateGuildExpressions)) ||
     botMember?.permissions.has(PermissionFlagsBits.Administrator);
 
   if (!canManageExpressions) {
@@ -112,26 +118,39 @@ async function uploadServerIconsFromAssets(guild, actorTag = 'Setup', assetsDir 
   if (iconFiles.length === 0) return report;
 
   await guild.emojis.fetch().catch(() => {});
-  const existingNames = new Set(
-    Array.from(guild.emojis.cache.values()).map((e) => String(e.name || '').toLowerCase())
-  );
+  const existingByLower = new Map();
+  for (const e of guild.emojis.cache.values()) {
+    const key = String(e.name || '').toLowerCase();
+    if (key) existingByLower.set(key, e);
+  }
 
   for (const icon of iconFiles) {
     const lower = icon.emojiName.toLowerCase();
-    if (existingNames.has(lower)) {
+    const existing = existingByLower.get(lower);
+
+    if (existing && !replaceExisting) {
       report.skipped.push(icon.emojiName);
       continue;
     }
 
     try {
+      if (existing && replaceExisting) {
+        await existing.delete(`Ticket Bot /setup icons (nadpisz) — przez ${actorTag}`);
+        existingByLower.delete(lower);
+      }
+
       const buf = fs.readFileSync(icon.fullPath);
       const created = await guild.emojis.create({
         attachment: buf,
         name: icon.emojiName,
-        reason: `Ticket Bot /setup all — wgrano przez ${actorTag}`,
+        reason: `Ticket Bot /setup ${replaceExisting ? 'icons (nadpisz)' : 'all'} — wgrano przez ${actorTag}`,
       });
-      existingNames.add(lower);
-      report.uploaded.push(created.name);
+      existingByLower.set(lower, created);
+      if (existing) {
+        report.replaced.push(created.name);
+      } else {
+        report.uploaded.push(created.name);
+      }
     } catch (err) {
       // Kod 30008 = Maximum number of emojis reached
       if (err?.code === 30008) {
@@ -148,10 +167,56 @@ async function uploadServerIconsFromAssets(guild, actorTag = 'Setup', assetsDir 
   return report;
 }
 
-async function ensureCategory(guild, name, overwrites, reason) {
-  const existing = guild.channels.cache.find(
-    (c) => c.type === ChannelType.GuildCategory && c.name.toLowerCase() === name.toLowerCase()
+/**
+ * Normalizuje nazwę kanału/kategorii Discord do czystego sluga ASCII:
+ * usuwa emoji, polskie znaki (ą/ć/ę/ł/ń/ó/ś/ź/ż), separatory (｜, ・, ×, •) i znaki specjalne.
+ * Np. "｜📩・stwórz・ticket" -> "stworz-ticket", "× 🛡️ ・ ZAUFANIE" -> "zaufanie".
+ */
+function normalizeDiscordSlug(name) {
+  return String(name || '')
+    .replace(/\s*→\s*\d+$/u, '')
+    .replace(/[łŁ]/g, 'l')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function matchesDiscordSlug(actualName, targetName) {
+  const actual = normalizeDiscordSlug(actualName);
+  const target = normalizeDiscordSlug(targetName);
+  if (!actual || !target) return false;
+  return actual === target || actual.endsWith(`-${target}`);
+}
+
+function findExistingChannelBySlug(guild, type, targetName, { preferredId = null } = {}) {
+  if (preferredId) {
+    const byId = guild.channels.cache.get(preferredId);
+    if (byId && byId.type === type && matchesDiscordSlug(byId.name, targetName)) {
+      return byId;
+    }
+  }
+
+  const matches = Array.from(guild.channels.cache.values()).filter(
+    (c) => c.type === type && matchesDiscordSlug(c.name, targetName)
   );
+  if (matches.length === 0) return null;
+
+  // Zawsze preferuj najstarszy (oryginalny) kanał, aby uniknąć używania nowszych duplikatów
+  matches.sort((a, b) => {
+    try {
+      const diff = BigInt(a.id) - BigInt(b.id);
+      return diff < 0n ? -1 : diff > 0n ? 1 : 0;
+    } catch {
+      return String(a.id).localeCompare(String(b.id));
+    }
+  });
+  return matches[0];
+}
+
+async function ensureCategory(guild, name, overwrites, reason) {
+  const existing = findExistingChannelBySlug(guild, ChannelType.GuildCategory, name);
   if (existing) return { channel: existing, created: false };
 
   const created = await guild.channels.create({
@@ -163,12 +228,10 @@ async function ensureCategory(guild, name, overwrites, reason) {
   return { channel: created, created: true };
 }
 
-async function ensureTextChannel(guild, { name, parentId, topic, overwrites, reason }) {
-  const existing = guild.channels.cache.find(
-    (c) => c.type === ChannelType.GuildText && c.name.toLowerCase() === name.toLowerCase()
-  );
+async function ensureTextChannel(guild, { name, parentId, topic, overwrites, reason, preferredId = null }) {
+  const existing = findExistingChannelBySlug(guild, ChannelType.GuildText, name, { preferredId });
   if (existing) {
-    if (parentId && existing.parentId !== parentId) {
+    if (parentId && !existing.parentId) {
       await existing.setParent(parentId, { lockPermissions: false }).catch(() => {});
     }
     return { channel: existing, created: false };
@@ -186,9 +249,23 @@ async function ensureTextChannel(guild, { name, parentId, topic, overwrites, rea
 }
 
 async function deployPanelToChannel(channel, payload, botUserId, { replaceExisting = false } = {}) {
+  const botMember =
+    channel.guild?.members?.me ||
+    (await channel.guild?.members?.fetchMe?.().catch(() => null));
+  const perms = botMember ? botMember.permissionsIn(channel) : null;
+  if (
+    perms &&
+    (!perms.has(PermissionFlagsBits.SendMessages) ||
+      (Array.isArray(payload?.files) && payload.files.length > 0 && !perms.has(PermissionFlagsBits.AttachFiles)))
+  ) {
+    const err = new Error('Missing Permissions');
+    err.code = 50013;
+    throw err;
+  }
+
   const recent = await channel.messages.fetch({ limit: 15 }).catch(() => null);
   const existingBotMsgs = recent
-    ? Array.from(recent.values()).filter((m) => m.author?.id === botUserId)
+    ? Array.from(recent.values()).filter((m) => m.author?.id === botUserId && !m.webhookId)
     : [];
 
   if (existingBotMsgs.length > 0 && !replaceExisting) {
@@ -304,6 +381,7 @@ async function bootstrapFullServer({ guild, client, db, actorUser, replacePanels
       allow: [
         PermissionFlagsBits.ViewChannel,
         PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.ManageChannels,
         PermissionFlagsBits.ManageMessages,
         PermissionFlagsBits.ManageWebhooks,
         PermissionFlagsBits.EmbedLinks,
@@ -468,10 +546,104 @@ async function bootstrapFullServer({ guild, client, db, actorUser, replacePanels
   };
 }
 
+/**
+ * Odświeża panele bota wyłącznie na już istniejących kanałach (dopasowanych po nazwie niezależnie od emoji/ozdobników).
+ * NIGDY nie tworzy nowych kanałów, kategorii ani ról.
+ */
+async function refreshExistingPanels({ guild, client, db, actorUser }) {
+  const botId = client.user.id;
+  await guild.channels.fetch().catch(() => {});
+  await guild.emojis.fetch().catch(() => {});
+
+  const currentCfg = db.getOrCreateGuildConfig(guild.id);
+  const trustInfoChan = findExistingChannelBySlug(guild, ChannelType.GuildText, 'czy-legit');
+  const legitCheckChan = findExistingChannelBySlug(guild, ChannelType.GuildText, 'legit-check');
+  const feesChan = findExistingChannelBySlug(guild, ChannelType.GuildText, 'lista-prowizji');
+  const calcChan = findExistingChannelBySlug(guild, ChannelType.GuildText, 'oblicz-prowizje');
+  const ticketPanelChan = findExistingChannelBySlug(guild, ChannelType.GuildText, 'stworz-ticket');
+
+  const patch = {};
+  if (legitCheckChan) patch.legitCheckChannelId = legitCheckChan.id;
+  const updatedConfig =
+    Object.keys(patch).length > 0 ? db.updateGuildConfig(guild.id, patch) : currentCfg;
+
+  const refreshed = [];
+  const missing = [];
+  const failed = [];
+
+  async function tryDeploy(channel, missingLabel, label, payload, onSent = null) {
+    if (!channel) {
+      missing.push(missingLabel);
+      return;
+    }
+    try {
+      const res = await deployPanelToChannel(channel, payload, botId, { replaceExisting: true });
+      if (res.sent) {
+        if (typeof onSent === 'function') onSent(res);
+        refreshed.push(`<#${channel.id}> (${label})`);
+      }
+    } catch (err) {
+      failed.push(`<#${channel.id}> (${label} — ${err?.code === 50013 ? 'brak uprawnień bota na tym kanale' : err?.message || 'błąd'})`);
+    }
+  }
+
+  await tryDeploy(
+    trustInfoChan,
+    '#czy-legit',
+    'Informacje Zaufanie',
+    buildTrustGuidePayload(updatedConfig, guild, legitCheckChan?.id || updatedConfig.legitCheckChannelId)
+  );
+
+  await tryDeploy(
+    legitCheckChan,
+    '#legit-check',
+    'Legit Check Wzór',
+    buildLegitCheckInfoPayload(updatedConfig, guild),
+    (res) => {
+      if (res.messageId) {
+        db.updateGuildConfig(guild.id, { legitCheckStickyMessageId: res.messageId });
+      }
+    }
+  );
+
+  await tryDeploy(
+    feesChan,
+    '#lista-prowizji',
+    'Lista Prowizji',
+    buildFeesPanelPayload(updatedConfig, guild)
+  );
+
+  await tryDeploy(
+    calcChan,
+    '#oblicz-prowizje',
+    'Kalkulator',
+    buildCalculatorPanelPayload(updatedConfig, guild)
+  );
+
+  await tryDeploy(
+    ticketPanelChan,
+    '#stworz-ticket',
+    'Stwórz Ticket',
+    buildTicketPanelPayload(updatedConfig, guild)
+  );
+
+  db.logAudit(guild.id, null, actorUser.id, 'SETUP_PANELS', {
+    refreshedCount: refreshed.length,
+    missing,
+    failedCount: failed.length,
+  });
+
+  return { refreshed, missing, failed };
+}
+
 module.exports = {
   SRC_ASSETS_DIR,
   normalizeEmojiName,
+  normalizeDiscordSlug,
+  matchesDiscordSlug,
+  findExistingChannelBySlug,
   listIconFiles,
   uploadServerIconsFromAssets,
   bootstrapFullServer,
+  refreshExistingPanels,
 };

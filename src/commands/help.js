@@ -33,8 +33,15 @@ const HELP_DOCS = Object.freeze({
         ],
       },
       {
-        usage: '/setup icons',
-        desc: 'Wgrywa na serwer wyłącznie brakujące customowe ikony emoji z folderu `src/assets`.',
+        usage: '/setup icons [nadpisz]',
+        desc: 'Wgrywa na serwer brakujące (lub podmienia istniejące) customowe ikony emoji z folderu `src/assets`.',
+        params: [
+          '`nadpisz` *(opcjonalny, Tak/Nie)* — czy usunąć i ponownie wgrać istniejące już emoji nowszymi plikami z `src/assets` (domyślnie `Nie`).',
+        ],
+      },
+      {
+        usage: '/setup panels',
+        desc: 'Odświeża panele bota wyłącznie na istniejących już kanałach (rozpoznaje ozdobne nazwy z emoji i polskimi znakami) — NIE tworzy nowych kanałów ani kategorii.',
         params: ['*Brak parametrów.*'],
       },
       {
@@ -45,7 +52,7 @@ const HELP_DOCS = Object.freeze({
           '`rola_admina` *(Rola)* — dodatkowa rola administratora bota.',
           '`rola_limit_20` / `50` / `100` / `200` / `rola_no_limit` *(Rola)* — ręczne podpięcie ID ról limitowych.',
           '`kategoria_wymiana_0_20` / `20_50` / `50_100` / `100_200` / `200_plus` / `kategoria_pomoc` *(Kategoria)* — kategorie dla ticketów.',
-          '`kanal_logow` / `kanal_legit_check` *(Kanał)* — kanały na logi/transkrypty HTML oraz automatyczne Legit Checki (+rep).',
+          '`kanal_logow` / `kanal_legit_check` / `kanal_opinii` / `kanal_powitalni` *(Kanał)* — kanały na logi/transkrypty HTML, Legit Checki (+rep), opinie (1–5 ⭐) oraz powitalnię.',
           '`czas_losowania` *(Liczba 3–60)* — czas trwania losowania przejęcia w sekundach.',
           '`max_otwartych` *(Liczba 1–5)* — max otwartych ticketów jednocześnie na użytkownika.',
           '`url_banera` *(Tekst)* — własny link `https://` do banera lub `default`.',
@@ -72,11 +79,12 @@ const HELP_DOCS = Object.freeze({
     short: 'Wysyła wybrany interaktywny panel (Stwórz Ticket, Lista Prowizji lub Kalkulator).',
     subcommands: [
       {
-        usage: '/panel [typ] [kanal]',
+        usage: '/panel [typ] [kanal] [zastap]',
         desc: 'Wysyła nowoczesny panel Components V2 z customowymi ikonami serwera.',
         params: [
-          '`typ` *(opcjonalny, wybór)* — `Stwórz Ticket`, `Lista Prowizji`, `Kalkulator Prowizji`, `Legit Check` lub `Zaufanie`.',
+          '`typ` *(opcjonalny, wybór)* — `Stwórz Ticket`, `Lista Prowizji`, `Kalkulator Prowizji`, `Legit Check`, `Zaufanie` lub `Powitalnia`.',
           '`kanal` *(opcjonalny, Kanał tekstowy)* — kanał docelowy (domyślnie kanał, na którym wpisano komendę).',
+          '`zastap` *(opcjonalny, Tak/Nie)* — usuwa poprzednią wiadomość panelu bota z tego kanału przed wysłaniem nowej.',
         ],
       },
     ],

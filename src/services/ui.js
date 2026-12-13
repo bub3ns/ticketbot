@@ -542,7 +542,7 @@ function buildTicketSummaryComponents(ticket, { mentionLine = null, guild = null
     statusText = `Przejęty przez <@${ticket.claimedBy}> ${em.uiText('success')}`;
   }
 
-  const detailLines = [`> ${em.uiText('bot')} **Klient:** <@${ticket.creatorId}>`];
+  const detailLines = [`> ${em.uiText('user')} **Klient:** <@${ticket.creatorId}>`];
 
   if (category.hasExchangeForm && ticket.fromMethod && ticket.toMethod && ticket.amountOriginalCents) {
     const cur = CURRENCY_MAP.get(ticket.currencyCode || 'PLN') || CURRENCIES[0];
@@ -583,7 +583,7 @@ function buildTicketSummaryComponents(ticket, { mentionLine = null, guild = null
   const options = [
     new StringSelectMenuOptionBuilder().setLabel('Przejmij ticketa').setValue('claim').setEmoji(em.uiComp('timer')),
     new StringSelectMenuOptionBuilder().setLabel('Oznacz jako zrealizowane').setValue('complete').setEmoji(em.uiComp('success')),
-    new StringSelectMenuOptionBuilder().setLabel('Dodaj osobę').setValue('add_user').setEmoji(em.uiComp('bot')),
+    new StringSelectMenuOptionBuilder().setLabel('Dodaj osobę').setValue('add_user').setEmoji(em.uiComp('user')),
     new StringSelectMenuOptionBuilder().setLabel('Powiadom Wymieniającego').setValue('notify').setEmoji(em.uiComp('bell')),
     new StringSelectMenuOptionBuilder().setLabel('Odprzejmij ticketa').setValue('unclaim').setEmoji(em.uiComp('hammer')),
     new StringSelectMenuOptionBuilder().setLabel('Zamknij ticketa').setValue('close').setEmoji(em.uiComp('shield')),
@@ -884,6 +884,272 @@ function buildTicketCompletedVouchPayload(ticket, realizatorId, guildConfig, gui
   };
 }
 
+function isExchangeCompletedReason(reason) {
+  const normalized = String(reason || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+  return normalized === 'wymiana zrealizowana' || normalized.startsWith('wymiana zrealizowana');
+}
+
+function formatStars(rating) {
+  const n = Math.min(5, Math.max(1, Math.round(Number(rating) || 1)));
+  return '⭐'.repeat(n) + '☆'.repeat(5 - n);
+}
+
+function buildStarOptions(descriptions) {
+  return [5, 4, 3, 2, 1].map((n) =>
+    new StringSelectMenuOptionBuilder()
+      .setLabel(`${'⭐'.repeat(n)} (${n}/5) — ${descriptions[n]}`)
+      .setValue(String(n))
+  );
+}
+
+/**
+ * Wiadomość DM wysyłana klientowi po zamknięciu ticketa z powodem "Wymiana Zrealizowana"
+ * z przyciskiem otwierającym okienko (modal) wystawiania opinii.
+ */
+function buildReviewPromptDmPayload({ guildName, ticket, exchangerId, exchangerLabel = null, disabled = false }) {
+  const fromLabel = ticket.fromMethod ? METHOD_MAP.get(ticket.fromMethod)?.label || ticket.fromMethod : null;
+  const toLabel = ticket.toMethod ? METHOD_MAP.get(ticket.toMethod)?.label || ticket.toMethod : null;
+  const amountLine =
+    fromLabel && toLabel && typeof ticket.amountOriginalCents === 'number'
+      ? `> 💱 **Wymiana:** **${fromLabel} → ${toLabel}** (\`${formatPln(ticket.amountOriginalCents)} ${ticket.currencyCode || 'PLN'}\`)`
+      : null;
+
+  const exchangerLine = exchangerId
+    ? `> 👤 **Exchanger:** <@${exchangerId}>${exchangerLabel ? ` (\`${sanitizeInlineCode(exchangerLabel)}\`)` : ''}`
+    : null;
+
+  const embed = new EmbedBuilder()
+    .setColor(disabled ? COLORS.SUCCESS_GREEN : 0xfacc15)
+    .setTitle(
+      disabled
+        ? `✅ Dziękujemy za opinię — Ticket #${ticket.ticketNumber}`
+        : `⭐ Wystaw opinię o wymianie — Ticket #${ticket.ticketNumber}`
+    )
+    .setDescription(
+      [
+        `> 🏠 **Serwer:** ${sanitizeUserText(guildName || 'Serwer Discord', 100)}`,
+        exchangerLine,
+        amountLine,
+        '',
+        disabled
+          ? 'Twoja opinia została już zapisana i opublikowana. Dziękujemy!'
+          : 'Twoja wymiana została zamknięta jako **Wymiana Zrealizowana**.\nKliknij przycisk **Wystaw opinię** poniżej, aby otworzyć okienko i ocenić transakcję (1–5 ⭐ + opcjonalna treść).',
+      ]
+        .filter((line) => line !== null)
+        .join('\n')
+    )
+    .setTimestamp();
+
+  const btn = new ButtonBuilder()
+    .setCustomId(`review:open:${ticket.guildId}:${ticket.id}`)
+    .setLabel(disabled ? 'Opinia wystawiona' : 'Wystaw opinię')
+    .setEmoji(disabled ? '✅' : '⭐')
+    .setStyle(disabled ? ButtonStyle.Secondary : ButtonStyle.Success)
+    .setDisabled(disabled);
+
+  return {
+    embeds: [embed],
+    components: [new ActionRowBuilder().addComponents(btn)],
+  };
+}
+
+/**
+ * Okienko (Modal) wystawiania opinii z 3 listami ocen 1–5 gwiazdek oraz opcjonalną treścią.
+ */
+function buildReviewModal(guildId, ticketId) {
+  const speedSelect = new StringSelectMenuBuilder()
+    .setCustomId('speed_rating')
+    .setPlaceholder('Wybierz ocenę (1–5 gwiazdek)')
+    .setRequired(true)
+    .setMinValues(1)
+    .setMaxValues(1)
+    .addOptions(
+      buildStarOptions({
+        5: 'Błyskawicznie',
+        4: 'Szybko',
+        3: 'Przeciętnie',
+        2: 'Wolno',
+        1: 'Bardzo wolno',
+      })
+    );
+
+  const flowSelect = new StringSelectMenuBuilder()
+    .setCustomId('flow_rating')
+    .setPlaceholder('Wybierz ocenę (1–5 gwiazdek)')
+    .setRequired(true)
+    .setMinValues(1)
+    .setMaxValues(1)
+    .addOptions(
+      buildStarOptions({
+        5: 'Bezproblemowo',
+        4: 'Bardzo dobrze',
+        3: 'Poprawnie',
+        2: 'Były problemy',
+        1: 'Bardzo źle',
+      })
+    );
+
+  const executionSelect = new StringSelectMenuBuilder()
+    .setCustomId('execution_rating')
+    .setPlaceholder('Wybierz ocenę (1–5 gwiazdek)')
+    .setRequired(true)
+    .setMinValues(1)
+    .setMaxValues(1)
+    .addOptions(
+      buildStarOptions({
+        5: 'Idealnie',
+        4: 'Dobrze',
+        3: 'Średnio',
+        2: 'Słabo',
+        1: 'Tragicznie',
+      })
+    );
+
+  const commentInput = new TextInputBuilder()
+    .setCustomId('comment')
+    .setPlaceholder('Napisz kilka słów o swojej wymianie (opcjonalnie)...')
+    .setStyle(TextInputStyle.Paragraph)
+    .setRequired(false)
+    .setMaxLength(500);
+
+  return new ModalBuilder()
+    .setCustomId(`review:submit:${guildId}:${ticketId}`)
+    .setTitle('Wystaw opinię o wymianie')
+    .addLabelComponents(
+      new LabelBuilder().setLabel('Czas realizacji (1–5 ⭐):').setStringSelectMenuComponent(speedSelect),
+      new LabelBuilder().setLabel('Przebieg transakcji (1–5 ⭐):').setStringSelectMenuComponent(flowSelect),
+      new LabelBuilder().setLabel('Realizacja wymiany (1–5 ⭐):').setStringSelectMenuComponent(executionSelect),
+      new LabelBuilder().setLabel('Treść opinii (opcjonalnie):').setTextInputComponent(commentInput)
+    );
+}
+
+/**
+ * Karta opublikowanej opinii wysyłana na kanał #opinie (Components V2).
+ */
+function buildPublishedReviewPayload({
+  ticket,
+  authorUser,
+  exchangerUser = null,
+  exchangerId,
+  speedRating,
+  flowRating,
+  executionRating,
+  comment = '',
+  guild = null,
+}) {
+  const em = createEmojiResolver(guild);
+  const arrow = em.uiText('arrow');
+
+  const authorDisplay = sanitizeInlineCode(
+    authorUser?.globalName || authorUser?.username || ticket.creatorId
+  );
+  const exchangerDisplay = exchangerUser
+    ? sanitizeInlineCode(exchangerUser.globalName || exchangerUser.username)
+    : null;
+
+  const avgNum = (speedRating + flowRating + executionRating) / 3;
+  const avgStr = avgNum.toFixed(1);
+  const accentColor =
+    avgNum >= 4 ? 0xfacc15 : avgNum >= 3 ? COLORS.WARN_YELLOW : COLORS.WARNING_RED;
+
+  const infoLines = [
+    `> ${em.uiText('user')} **Twórca opinii:** <@${authorUser.id}> (\`${authorDisplay}\`)`,
+    `> ${em.uiText('exchanger')} **Nick exchangera:** <@${exchangerId}>${exchangerDisplay ? ` (\`${exchangerDisplay}\`)` : ''}`,
+  ];
+
+  if (ticket.fromMethod && ticket.toMethod && typeof ticket.amountOriginalCents === 'number') {
+    const from = METHOD_MAP.get(ticket.fromMethod);
+    const to = METHOD_MAP.get(ticket.toMethod);
+    if (from && to) {
+      const fromIcon = em.methodText(from.id, from.emoji);
+      const toIcon = em.methodText(to.id, to.emoji);
+      infoLines.push(
+        `> ${em.uiText('cart')} **Wymiana:** ${fromIcon} **${from.label}** ${arrow} ${toIcon} **${to.label}** (\`${formatPln(ticket.amountOriginalCents)} ${ticket.currencyCode || 'PLN'}\`)`
+      );
+    }
+  }
+
+  const cleanComment = sanitizeUserText(comment || '', 500);
+  const contentLine = cleanComment
+    ? `> ${em.uiText('info')} **Treść:**\n> ${cleanComment.replace(/\n/g, '\n> ')}`
+    : `> ${em.uiText('info')} **Treść:** *Brak*`;
+
+  const ratingLines = [
+    `> ${em.uiText('timer')} **Czas realizacji:** ${formatStars(speedRating)} (\`${speedRating}/5\`)`,
+    `> ${arrow} **Przebieg transakcji:** ${formatStars(flowRating)} (\`${flowRating}/5\`)`,
+    `> ${em.uiText('success')} **Realizacja wymiany:** ${formatStars(executionRating)} (\`${executionRating}/5\`)`,
+    `> ⭐ **Średnia ocena:** **\`${avgStr} / 5\`**`,
+  ];
+
+  const container = new ContainerBuilder()
+    .setAccentColor(accentColor)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`### ⭐ Nowa opinia — Ticket #${ticket.ticketNumber}`),
+      new TextDisplayBuilder().setContent(infoLines.join('\n'))
+    )
+    .addSeparatorComponents(smallDivider())
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(contentLine))
+    .addSeparatorComponents(smallDivider())
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(ratingLines.join('\n')),
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+    );
+
+  return {
+    components: [container],
+    flags: MessageFlags.IsComponentsV2,
+  };
+}
+
+/**
+ * Karta powitalna wysyłana na kanał #powitalnia po dołączeniu nowego członka (Components V2, bez obrazków).
+ */
+function buildWelcomeCardPayload({ member = null, user = null, guild = null, memberNumber = null }) {
+  const em = createEmojiResolver(guild);
+  const targetUser = user || member?.user;
+  const userId = targetUser?.id || member?.id || '0';
+  const serverName = sanitizeUserText(guild?.name || BRAND.NAME, 100);
+  let resolvedCount = Number(memberNumber);
+  if (!Number.isFinite(resolvedCount) || resolvedCount < 1) {
+    const rawCount = Number(guild?.memberCount) || 1;
+    const cachedBots = guild?.members?.cache
+      ? Array.from(guild.members.cache.values()).filter((m) => m.user?.bot).length
+      : 0;
+    const botSubtract = Math.max(cachedBots, rawCount > 1 ? 1 : 0);
+    resolvedCount = Math.max(1, rawCount - botSubtract);
+  }
+  const year = new Date().getFullYear();
+
+  const container = new ContainerBuilder()
+    .setAccentColor(COLORS.BRAND_PURPLE)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        [
+          `> ${em.uiText('welcome')} **Witamy** <@${userId}> na serwerze **${serverName}**.`,
+          `> ${em.uiText('members')} **Jesteś** naszym **${resolvedCount}** członkiem.`,
+        ].join('\n')
+      )
+    )
+    .addSeparatorComponents(smallDivider())
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('heart')} **Mamy nadzieję**, że zostaniesz **z nami na dłużej.**`
+      )
+    )
+    .addSeparatorComponents(smallDivider())
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} © ${year} ${serverName}`)
+    );
+
+  return {
+    components: [container],
+    flags: MessageFlags.IsComponentsV2,
+  };
+}
+
 module.exports = {
   buildTicketPanelPayload,
   buildFeesPanelPayload,
@@ -896,6 +1162,12 @@ module.exports = {
   formatLegitCheckText,
   isAutoVouchAllowed,
   matchesLegitCheckPattern,
+  isExchangeCompletedReason,
+  formatStars,
+  buildReviewPromptDmPayload,
+  buildReviewModal,
+  buildPublishedReviewPayload,
+  buildWelcomeCardPayload,
   buildCategoryModal,
   buildCalculatorModal,
   buildEditTicketModal,

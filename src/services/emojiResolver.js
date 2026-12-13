@@ -41,6 +41,11 @@ const UI_EMOJI_PREFERENCES = Object.freeze({
   info: ['info'],
   arrow: ['arrow'],
   hammer: ['hammer'],
+  user: ['user'],
+  exchanger: ['exchanger'],
+  welcome: ['welcome'],
+  members: ['members'],
+  heart: ['heart'],
   calc: ['calc', 'calculator', 'developer'],
   bell: ['timer'],
 });
@@ -56,6 +61,11 @@ const UI_UNICODE_FALLBACK = Object.freeze({
   info: 'ℹ️',
   arrow: '»',
   hammer: '🔨',
+  user: '👤',
+  exchanger: '👑',
+  welcome: '👋',
+  members: '👥',
+  heart: '💖',
   calc: '🧮',
   bell: '🔔',
 });

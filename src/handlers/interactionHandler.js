@@ -4,6 +4,7 @@ const { MessageFlags } = require('discord.js');
 const { CATEGORY_MAP } = require('../../config/defaults');
 const { commandsMap } = require('../commands');
 const { calculateExchange, calculateReverseExchange } = require('../services/calculator');
+const { SNOWFLAKE_RE } = require('../config/env');
 const {
   buildAddUserModal,
   buildCalculatorModal,
@@ -12,7 +13,9 @@ const {
   buildCloseReasonModal,
   buildFeesDetailPayload,
   buildLegitCheckModal,
+  buildReviewModal,
   formatLegitCheckText,
+  isExchangeCompletedReason,
 } = require('../services/ui');
 const { canCloseTicket, isSeller } = require('../security/permissions');
 const { parseCurrencyAmount, safeAllowedMentions } = require('../security/sanitize');
@@ -56,16 +59,6 @@ function createInteractionHandler(ctx) {
   const { db, logger, rateLimiter, raffleManager, ticketService } = ctx;
 
   return async function handleInteraction(interaction) {
-    if (!interaction.inGuild() || !interaction.guild) {
-      if (interaction.isRepliable()) {
-        const msg = interaction.guildId
-          ? '❌ Bot nie znajduje się na liście członków tego serwera (został dodany tylko jako aplikacja użytkownika). Zaproś go na serwer jako **bota serwerowego** ze scope `bot applications.commands`, aby mógł tworzyć kanały ticketów.'
-          : '❌ Ten bot działa wyłącznie na serwerach Discord.';
-        await safeEphemeralError(interaction, msg);
-      }
-      return;
-    }
-
     const globalLimit = rateLimiter.consume(`global:${interaction.user.id}`, 12, 10_000);
     if (!globalLimit.allowed) {
       if (interaction.isRepliable()) {
@@ -73,6 +66,37 @@ function createInteractionHandler(ctx) {
           interaction,
           `⏳ Zbyt wiele akcji naraz. Spróbuj ponownie za **${Math.ceil(globalLimit.retryAfterMs / 1000)}s**.`
         );
+      }
+      return;
+    }
+
+    // Interakcje wystawiania opinii (przycisk + okienko) działają również w prywatnych wiadomościach (DM)
+    if (interaction.isButton() && interaction.customId.startsWith('review:open:')) {
+      try {
+        await handleReviewOpenButton(interaction);
+      } catch (err) {
+        logger.error('Błąd otwierania okienka opinii:', err);
+        await safeEphemeralError(interaction, '❌ Nie udało się otworzyć okienka opinii. Spróbuj ponownie.');
+      }
+      return;
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith('review:submit:')) {
+      try {
+        await handleReviewModalSubmit(interaction);
+      } catch (err) {
+        logger.error('Błąd zapisywania opinii z okienka:', err);
+        await safeEphemeralError(interaction, '❌ Wystąpił błąd podczas zapisywania opinii. Spróbuj ponownie.');
+      }
+      return;
+    }
+
+    if (!interaction.inGuild() || !interaction.guild) {
+      if (interaction.isRepliable()) {
+        const msg = interaction.guildId
+          ? '❌ Bot nie znajduje się na liście członków tego serwera (został dodany tylko jako aplikacja użytkownika). Zaproś go na serwer jako **bota serwerowego** ze scope `bot applications.commands`, aby mógł tworzyć kanały ticketów.'
+          : '❌ Ten bot działa wyłącznie na serwerach Discord.';
+        await safeEphemeralError(interaction, msg);
       }
       return;
     }
@@ -562,6 +586,67 @@ function createInteractionHandler(ctx) {
     }
 
     return undefined;
+  }
+
+  function parseReviewCustomId(customId, prefix) {
+    const rest = customId.slice(prefix.length);
+    const parts = rest.split(':');
+    if (parts.length !== 2) return null;
+    const [guildId, rawTicketId] = parts;
+    if (!SNOWFLAKE_RE.test(guildId)) return null;
+    const ticketId = parsePositiveInt(rawTicketId);
+    if (!ticketId) return null;
+    return { guildId, ticketId };
+  }
+
+  async function handleReviewOpenButton(interaction) {
+    const parsed = parseReviewCustomId(interaction.customId, 'review:open:');
+    if (!parsed) {
+      return safeEphemeralError(interaction, '❌ Nieprawidłowy identyfikator opinii.');
+    }
+
+    const ticket = db.getTicketById(parsed.guildId, parsed.ticketId);
+    if (!ticket) {
+      return safeEphemeralError(interaction, '❌ Nie znaleziono tego ticketa.');
+    }
+    if (ticket.creatorId !== interaction.user.id) {
+      return safeEphemeralError(interaction, '❌ Tylko autor tego ticketa może wystawić opinię.');
+    }
+    if (ticket.status !== 'CLOSED' || !isExchangeCompletedReason(ticket.closeReason)) {
+      return safeEphemeralError(
+        interaction,
+        '❌ Opinia jest dostępna tylko dla ticketów zamkniętych z powodem **Wymiana Zrealizowana**.'
+      );
+    }
+    if (db.getReviewByTicket(parsed.guildId, parsed.ticketId)) {
+      return safeEphemeralError(interaction, '✅ Opinia dla tego ticketa została już wystawiona. Dziękujemy!');
+    }
+
+    await interaction.showModal(buildReviewModal(parsed.guildId, parsed.ticketId));
+    return undefined;
+  }
+
+  async function handleReviewModalSubmit(interaction) {
+    const parsed = parseReviewCustomId(interaction.customId, 'review:submit:');
+    if (!parsed) {
+      return safeEphemeralError(interaction, '❌ Nieprawidłowy identyfikator opinii.');
+    }
+
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const result = await ticketService.handleReviewModalSubmit(interaction, parsed.guildId, parsed.ticketId);
+    if (!result.ok) {
+      return interaction.editReply({ content: `❌ ${result.error}` });
+    }
+
+    if (result.published && result.jumpUrl) {
+      return interaction.editReply({
+        content: `✅ Dziękujemy! Twoja opinia została opublikowana na <#${result.channelId}>.\n🔗 [Zobacz swoją opinię](${result.jumpUrl})`,
+      });
+    }
+
+    return interaction.editReply({
+      content: '✅ Dziękujemy! Twoja opinia została zapisana *(kanał `#opinie` nie został jeszcze skonfigurowany na serwerze)*.',
+    });
   }
 }
 

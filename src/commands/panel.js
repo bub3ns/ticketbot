@@ -13,6 +13,7 @@ const {
   buildLegitCheckInfoPayload,
   buildTicketPanelPayload,
   buildTrustGuidePayload,
+  buildWelcomeCardPayload,
 } = require('../services/ui');
 const { safeAllowedMentions } = require('../security/sanitize');
 
@@ -32,7 +33,8 @@ module.exports = {
           { name: 'Lista Prowizji', value: 'prowizje' },
           { name: 'Kalkulator Prowizji (Oblicz prowizję)', value: 'kalkulator' },
           { name: 'Legit Check (Wzór i przykład)', value: 'legit_check' },
-          { name: 'Zaufanie / Bezpieczeństwo (#czy-legit)', value: 'zaufanie' }
+          { name: 'Zaufanie / Bezpieczeństwo (#czy-legit)', value: 'zaufanie' },
+          { name: 'Powitalnia (testowa karta powitalna)', value: 'powitalnia' }
         )
     )
     .addChannelOption((opt) =>
@@ -40,6 +42,12 @@ module.exports = {
         .setName('kanal')
         .setDescription('Kanał, na który wysłać panel (domyślnie bieżący)')
         .addChannelTypes(ChannelType.GuildText)
+        .setRequired(false)
+    )
+    .addBooleanOption((opt) =>
+      opt
+        .setName('zastap')
+        .setDescription('Czy usunąć poprzednią wiadomość panelu bota na tym kanale (domyślnie: nie)')
         .setRequired(false)
     ),
 
@@ -76,20 +84,42 @@ module.exports = {
     } else if (panelType === 'zaufanie') {
       payload = buildTrustGuidePayload(guildConfig, interaction.guild, guildConfig.legitCheckChannelId);
       label = 'Informacje Zaufanie';
+    } else if (panelType === 'powitalnia') {
+      payload = buildWelcomeCardPayload({ member: interaction.member, user: interaction.user, guild: interaction.guild });
+      label = 'Powitalnia (test)';
     } else {
       payload = buildTicketPanelPayload(guildConfig, interaction.guild);
       label = 'Stwórz Ticket';
     }
 
+    const replaceExisting = Boolean(interaction.options.getBoolean('zastap'));
+    if (replaceExisting && ctx.client?.user?.id) {
+      const recent = await targetChannel.messages.fetch({ limit: 15 }).catch(() => null);
+      if (recent) {
+        for (const msg of recent.values()) {
+          if (msg.author?.id === ctx.client.user.id) {
+            await msg.delete().catch(() => {});
+          }
+        }
+      }
+    }
+
     const sentMsg = await targetChannel.send({
       ...payload,
-      allowedMentions: safeAllowedMentions(),
+      allowedMentions:
+        panelType === 'powitalnia'
+          ? safeAllowedMentions({ users: [interaction.user.id] })
+          : safeAllowedMentions(),
     });
 
     if (panelType === 'legit_check') {
       ctx.db.updateGuildConfig(interaction.guildId, {
         legitCheckChannelId: targetChannel.id,
         legitCheckStickyMessageId: sentMsg.id,
+      });
+    } else if (panelType === 'powitalnia') {
+      ctx.db.updateGuildConfig(interaction.guildId, {
+        welcomeChannelId: targetChannel.id,
       });
     }
 

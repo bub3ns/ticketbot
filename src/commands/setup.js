@@ -11,6 +11,7 @@ const { COLORS, LIMITS } = require('../../config/defaults');
 const { getGuildLimitRoles, isAdmin } = require('../security/permissions');
 const {
   bootstrapFullServer,
+  refreshExistingPanels,
   uploadServerIconsFromAssets,
 } = require('../services/serverSetup');
 const { formatPln, isSafeHttpUrl, sanitizeUserText } = require('../security/sanitize');
@@ -34,7 +35,17 @@ module.exports = {
     .addSubcommand((sub) =>
       sub
         .setName('icons')
-        .setDescription('Wgrywa na serwer brakujące ikony emoji z folderu src/assets')
+        .setDescription('Wgrywa na serwer brakujące (lub podmienia istniejące) ikony emoji z folderu src/assets')
+        .addBooleanOption((opt) =>
+          opt
+            .setName('nadpisz')
+            .setDescription('Czy zastąpić już istniejące emoji nowszymi plikami z src/assets (domyślnie: nie)')
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('panels')
+        .setDescription('Odświeża panele bota na istniejących kanałach BEZ tworzenia nowych kanałów i kategorii')
     )
     .addSubcommand((sub) =>
       sub
@@ -99,6 +110,18 @@ module.exports = {
             .setDescription('Kanał #legit-check do automatycznych opinii (+rep) przez webhook')
             .addChannelTypes(ChannelType.GuildText)
         )
+        .addChannelOption((opt) =>
+          opt
+            .setName('kanal_opinii')
+            .setDescription('Kanał #opinie do publikowania ocen z gwiazdkami (1–5 ⭐) po zamknięciu ticketa')
+            .addChannelTypes(ChannelType.GuildText)
+        )
+        .addChannelOption((opt) =>
+          opt
+            .setName('kanal_powitalni')
+            .setDescription('Kanał #powitalnia dla automatycznych wiadomości powitalnych nowych członków')
+            .addChannelTypes(ChannelType.GuildText)
+        )
         .addIntegerOption((opt) =>
           opt
             .setName('czas_losowania')
@@ -154,8 +177,9 @@ module.exports = {
 
     if (sub === 'icons') {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const replaceExisting = interaction.options.getBoolean('nadpisz') || false;
       const lock = await ctx.locks.runExclusive(`setup:${interaction.guildId}`, async () =>
-        uploadServerIconsFromAssets(interaction.guild, interaction.user.tag)
+        uploadServerIconsFromAssets(interaction.guild, interaction.user.tag, undefined, { replaceExisting })
       );
       if (!lock.acquired) {
         return interaction.editReply({ content: '⏳ Na tym serwerze trwa już konfiguracja `/setup`.' });
@@ -170,10 +194,42 @@ module.exports = {
       const lines = [
         '✅ Synchronizacja ikon z `src/assets` zakończona!',
         `• **Wgrano nowe (${icons.uploaded.length}):** ${icons.uploaded.length > 0 ? icons.uploaded.map((n) => `\`:${n}:\``).join(', ') : 'brak'}`,
-        `• **Już istniały (${icons.skipped.length}):** ${icons.skipped.length}`,
       ];
+      if (icons.replaced.length > 0) {
+        lines.push(`• **Podmieniono istniejące (${icons.replaced.length}):** ${icons.replaced.map((n) => `\`:${n}:\``).join(', ')}`);
+      }
+      lines.push(`• **Pominięto (już istniały): ${icons.skipped.length}**`);
       if (icons.failed.length > 0) {
         lines.push(`• **Błędy (${icons.failed.length}):** ${icons.failed.slice(0, 5).join(', ')}`);
+      }
+      return interaction.editReply({ content: lines.join('\n') });
+    }
+
+    if (sub === 'panels') {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const lock = await ctx.locks.runExclusive(`setup:${interaction.guildId}`, async () =>
+        refreshExistingPanels({
+          guild: interaction.guild,
+          client: ctx.client,
+          db: ctx.db,
+          actorUser: interaction.user,
+        })
+      );
+      if (!lock.acquired) {
+        return interaction.editReply({ content: '⏳ Na tym serwerze trwa już konfiguracja `/setup`.' });
+      }
+      const { refreshed, missing, failed = [] } = lock.result;
+      await ctx.legitCounter?.syncGuild(interaction.guild);
+      await ctx.reviewsCounter?.syncGuild(interaction.guild);
+      const lines = [
+        '✅ **Odświeżono panele na istniejących kanałach (bez tworzenia żadnych nowych kanałów)!**',
+        `• **Zaktualizowane panele (${refreshed.length}):** ${refreshed.length > 0 ? refreshed.join(', ') : 'brak'}`,
+      ];
+      if (failed.length > 0) {
+        lines.push(`• **Błędy uprawnień (${failed.length}):** ${failed.join(', ')}`);
+      }
+      if (missing.length > 0) {
+        lines.push(`• **Nie znaleziono kanałów:** ${missing.join(', ')} *(możesz wysłać ręcznie przez \`/panel\`)*`);
       }
       return interaction.editReply({ content: lines.join('\n') });
     }
@@ -210,6 +266,8 @@ module.exports = {
       }
 
       const res = lock.result;
+      await ctx.legitCounter?.syncGuild(guild);
+      await ctx.reviewsCounter?.syncGuild(guild);
       const lines = ['✅ **Pełna konfiguracja serwera (`/setup all`) zakończona!**'];
 
       if (res.icons.missingPermission) {
@@ -275,6 +333,8 @@ module.exports = {
     const otherCat = interaction.options.getChannel('kategoria_pomoc');
     const logChannel = interaction.options.getChannel('kanal_logow');
     const legitCheckChannel = interaction.options.getChannel('kanal_legit_check');
+    const reviewsChannel = interaction.options.getChannel('kanal_opinii');
+    const welcomeChannel = interaction.options.getChannel('kanal_powitalni');
     const raffleSeconds = interaction.options.getInteger('czas_losowania');
     const maxOpen = interaction.options.getInteger('max_otwartych');
     const bannerUrl = interaction.options.getString('url_banera');
@@ -292,6 +352,8 @@ module.exports = {
     if (otherCat) patch.otherCategoryId = otherCat.id;
     if (logChannel) patch.logChannelId = logChannel.id;
     if (legitCheckChannel) patch.legitCheckChannelId = legitCheckChannel.id;
+    if (reviewsChannel) patch.reviewsChannelId = reviewsChannel.id;
+    if (welcomeChannel) patch.welcomeChannelId = welcomeChannel.id;
     if (raffleSeconds !== null) patch.raffleSeconds = raffleSeconds;
     if (maxOpen !== null) patch.maxOpenTickets = maxOpen;
     if (bannerUrl !== null) {
@@ -311,6 +373,12 @@ module.exports = {
 
     const updated = ctx.db.updateGuildConfig(interaction.guildId, patch);
     ctx.db.logAudit(interaction.guildId, null, interaction.user.id, 'CONFIG_UPDATED', patch);
+    if (legitCheckChannel) {
+      ctx.legitCounter?.syncGuild(interaction.guild, legitCheckChannel).catch(() => {});
+    }
+    if (reviewsChannel) {
+      ctx.reviewsCounter?.syncGuild(interaction.guild, reviewsChannel).catch(() => {});
+    }
 
     return interaction.reply({
       content: '✅ Zaktualizowano konfigurację serwera.',
@@ -342,6 +410,8 @@ function buildConfigEmbed(cfg, guild) {
       { name: 'Rola Realizatora', value: fmtRole(cfg.sellerRoleId), inline: true },
       { name: 'Kanał Logów', value: fmtChan(cfg.logChannelId), inline: true },
       { name: 'Kanał Legit Check', value: fmtChan(cfg.legitCheckChannelId), inline: true },
+      { name: 'Kanał Opinii (⭐)', value: fmtChan(cfg.reviewsChannelId), inline: true },
+      { name: 'Kanał Powitalni (👋)', value: fmtChan(cfg.welcomeChannelId), inline: true },
       { name: '🔐 Zapisane role limitowe (dostęp wg kwoty & /newseller)', value: limitRolesText, inline: false },
       { name: 'Wymiana (0→20)', value: fmtChan(cfg.buyTier1CategoryId), inline: true },
       { name: 'Wymiana (20→50)', value: fmtChan(cfg.buyTier2CategoryId), inline: true },

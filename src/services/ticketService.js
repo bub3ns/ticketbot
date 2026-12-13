@@ -35,21 +35,29 @@ const { calculateExchange } = require('./calculator');
 const { createEmojiResolver } = require('./emojiResolver');
 const {
   buildLegitCheckInfoPayload,
+  buildPublishedReviewPayload,
+  buildReviewPromptDmPayload,
   buildTicketCompletedVouchPayload,
   buildTicketSummaryComponents,
+  buildWelcomeCardPayload,
   formatLegitCheckText,
   isAutoVouchAllowed,
+  isExchangeCompletedReason,
   matchesLegitCheckPattern,
 } = require('./ui');
 const { generateTranscriptAttachment } = require('./transcript');
+const { matchesGeneralLegitCheckFormat } = require('./legitCounter');
+const { findExistingChannelBySlug } = require('./serverSetup');
 
 class TicketService {
-  constructor({ client, db, logger, locks, raffleManager }) {
+  constructor({ client, db, logger, locks, raffleManager, legitCounter = null, reviewsCounter = null }) {
     this.client = client;
     this.db = db;
     this.logger = logger;
     this.locks = locks;
     this.raffleManager = raffleManager;
+    this.legitCounter = legitCounter;
+    this.reviewsCounter = reviewsCounter;
   }
 
   /**
@@ -883,6 +891,7 @@ class TicketService {
 
       // Odśwież przypiętą wiadomość informacyjną na samym dole #legit-check
       await this.refreshLegitCheckStickyMessage(legitChannel, guildConfig);
+      await this.legitCounter?.recordVouch(legitChannel);
 
       // Automatycznie zamknij kanał ticketa po wystawieniu Legit Checka (nawet dla klienta bez rangi Realizator)
       await this.autoCloseTicketAfterVouch(
@@ -997,7 +1006,12 @@ class TicketService {
 
       if (channel && channel.isTextBased()) {
         const em = createEmojiResolver(guild);
-        const closingEmbed = new EmbedBuilder()
+        // Jeśli powód zamknięcia to "Wymiana Zrealizowana", wyślij klientowi DM z przyciskiem otwierającym okienko opinii (1–5 ⭐)
+      if (isExchangeCompletedReason(reason)) {
+        await this.sendReviewPromptToClient(interaction.guild, updated, interaction.user);
+      }
+
+      const closingEmbed = new EmbedBuilder()
           .setColor(COLORS.SUCCESS_GREEN)
           .setDescription(
             `${em.uiText('success')} Legit Check został zweryfikowany! Kanał zostanie automatycznie zamknięty za **${Math.max(1, Math.round(LIMITS.CLOSE_DELETE_DELAY_MS / 1000))}s**.`
@@ -1037,25 +1051,30 @@ class TicketService {
       return;
     }
 
-    // Administratorzy mogą pisać na #legit-check swobodnie — ale po ich wiadomości też odświeżamy wzór na sam dół!
-    const member = message.member || (await guild.members.fetch(message.author.id).catch(() => null));
-    if (member && isAdmin(member, guildConfig)) {
-      await this.refreshLegitCheckStickyMessage(message.channel, guildConfig);
-      return;
-    }
-
     const trimmedContent = String(message.content || '').trim();
     const startsWithRep = /^\+rep\b/i.test(trimmedContent);
 
-    // 1. Zwykła wiadomość (niezaczynająca się od +rep) -> ciche usunięcie, brak jakiejkolwiek odpowiedzi
+    // 1. Zwykła wiadomość (niezaczynająca się od +rep, np. "ss", "sdjasdsajd") -> natychmiastowe ciche usunięcie dla KAŻDEGO (w tym Admina), bez odświeżania panelu!
     if (!startsWithRep) {
       await message.delete().catch(() => { });
       return;
     }
 
-    // 2. Wiadomość +rep od osoby bez zrealizowanego ticketa -> ciche usunięcie, brak odpowiedzi
+    // 2. Wiadomość +rep od osoby bez oczekującego ticketa w bazie:
+    //    - jeśli pasuje do ścisłego wzoru (+rep @realizator wymiana <kwota> <Z CZEGO> na <NA CO> z poprawnymi metodami) -> zostawiamy, reagujemy :success:, zliczamy i odświeżamy wzór!
+    //    - jeśli NIE pasuje do wzoru -> natychmiastowe ciche usunięcie!
     const pendingTickets = this.db.getPendingVouchTicketsByCreator(guild.id, message.author.id);
     if (pendingTickets.length === 0) {
+      if (matchesGeneralLegitCheckFormat(trimmedContent)) {
+        const em = createEmojiResolver(guild);
+        const reactEmoji = em.uiComp('success');
+        await message.react(typeof reactEmoji === 'string' ? reactEmoji : reactEmoji.id).catch(() => {
+          message.react('✅').catch(() => { });
+        });
+        await this.refreshLegitCheckStickyMessage(message.channel, guildConfig);
+        await this.legitCounter?.recordVouch(message.channel);
+        return;
+      }
       await message.delete().catch(() => { });
       return;
     }
@@ -1108,6 +1127,7 @@ class TicketService {
 
       // Odśwież panel ze wzorem na sam dół kanału #legit-check (zawsze najnowsza wiadomość)
       await this.refreshLegitCheckStickyMessage(message.channel, guildConfig);
+      await this.legitCounter?.recordVouch(message.channel);
 
       // Automatycznie zamknij kanał ticketa klienta
       const updated = this.db.getTicketById(guild.id, matchedTicket.id);
@@ -1269,6 +1289,7 @@ class TicketService {
       });
 
       await this.refreshLegitCheckStickyMessage(legitChannel, guildConfig);
+      await this.legitCounter?.recordVouch(legitChannel);
 
       const updated = this.db.getTicketById(guild.id, matchedTicket.id);
       await this.autoCloseTicketAfterVouch(
@@ -1466,6 +1487,11 @@ class TicketService {
         }
       }
 
+      // Jeśli powód zamknięcia to "Wymiana Zrealizowana", wyślij klientowi DM z przyciskiem otwierającym okienko opinii (1–5 ⭐)
+      if (isExchangeCompletedReason(reason)) {
+        await this.sendReviewPromptToClient(interaction.guild, updated, interaction.user);
+      }
+
       const closingEmbed = new EmbedBuilder()
         .setColor(COLORS.WARNING_RED)
         .setDescription(
@@ -1515,6 +1541,268 @@ class TicketService {
       (await guild.channels.fetch(guildConfig.legitCheckChannelId).catch(() => null));
     if (!legitCh || !legitCh.permissionOverwrites) return;
     await legitCh.permissionOverwrites.delete(userId).catch(() => { });
+  }
+
+  /**
+   * Rozwiązuje kanał #opinie (z zapisanego ID lub auto-wykrywania po nazwie: opinie / recenzje).
+   */
+  async resolveReviewsChannel(guild, guildConfig) {
+    if (!guild) return null;
+    const cfg = guildConfig || this.db.getOrCreateGuildConfig(guild.id);
+    let channel = null;
+
+    if (cfg.reviewsChannelId) {
+      channel =
+        guild.channels.cache.get(cfg.reviewsChannelId) ||
+        (await guild.channels.fetch(cfg.reviewsChannelId).catch(() => null));
+    }
+
+    if (!channel) {
+      await guild.channels.fetch().catch(() => {});
+      channel =
+        findExistingChannelBySlug(guild, ChannelType.GuildText, 'opinie') ||
+        findExistingChannelBySlug(guild, ChannelType.GuildText, 'recenzje');
+      if (channel && channel.id !== cfg.reviewsChannelId) {
+        this.db.updateGuildConfig(guild.id, { reviewsChannelId: channel.id });
+      }
+    }
+
+    return channel && channel.isTextBased() ? channel : null;
+  }
+
+  /**
+   * Wysyła do klienta na DM wiadomość z przyciskiem "⭐ Wystaw opinię" po zamknięciu ticketa z powodem "Wymiana Zrealizowana".
+   */
+  async sendReviewPromptToClient(guild, ticket, closedByUser = null) {
+    if (!guild || !ticket || !ticket.creatorId) return;
+    if (this.db.getReviewByTicket(guild.id, ticket.id)) return;
+
+    const creatorUser = await this.client.users.fetch(ticket.creatorId).catch(() => null);
+    if (!creatorUser) return;
+
+    const exchangerId = ticket.claimedBy || ticket.closedBy || closedByUser?.id || null;
+    let exchangerLabel = null;
+    if (exchangerId) {
+      const exUser =
+        (closedByUser && closedByUser.id === exchangerId ? closedByUser : null) ||
+        (await this.client.users.fetch(exchangerId).catch(() => null));
+      if (exUser) {
+        exchangerLabel = exUser.globalName || exUser.username;
+      }
+    }
+
+    const payload = buildReviewPromptDmPayload({
+      guildName: guild.name,
+      ticket,
+      exchangerId,
+      exchangerLabel,
+      disabled: false,
+    });
+
+    await creatorUser
+      .send({
+        ...payload,
+        allowedMentions: safeAllowedMentions(),
+      })
+      .catch((err) => {
+        this.logger.warn(
+          `Nie udało się wysłać DM z prośbą o opinię dla klienta ${ticket.creatorId} (Ticket #${ticket.ticketNumber}):`,
+          err.message
+        );
+      });
+  }
+
+  /**
+   * Przetwarza wysłane okienko (modal) opinii klienta (działa również z DM), zapisuje w SQLite i publikuje na #opinie.
+   */
+  async handleReviewModalSubmit(interaction, guildId, ticketId) {
+    const ticket = this.db.getTicketById(guildId, ticketId);
+    if (!ticket) {
+      return { ok: false, error: 'Nie znaleziono tego ticketa.' };
+    }
+
+    if (ticket.creatorId !== interaction.user.id) {
+      return { ok: false, error: 'Tylko osoba, która utworzyła ten ticket, może wystawić do niego opinię.' };
+    }
+
+    if (ticket.status !== 'CLOSED' || !isExchangeCompletedReason(ticket.closeReason)) {
+      return { ok: false, error: 'Opinia jest dostępna wyłącznie dla ticketów zamkniętych z powodem **Wymiana Zrealizowana**.' };
+    }
+
+    const parseRating = (fieldId) => {
+      const raw = interaction.fields.getStringSelectValues(fieldId)?.[0];
+      if (!/^[1-5]$/.test(String(raw ?? ''))) return null;
+      return Number.parseInt(raw, 10);
+    };
+
+    const speedRating = parseRating('speed_rating');
+    const flowRating = parseRating('flow_rating');
+    const executionRating = parseRating('execution_rating');
+
+    if (!speedRating || !flowRating || !executionRating) {
+      return { ok: false, error: 'Wybierz wszystkie oceny od **1 do 5 gwiazdek**.' };
+    }
+
+    const rawComment = interaction.fields.getTextInputValue('comment') || '';
+    const cleanComment = sanitizeUserText(rawComment, 500);
+
+    const lock = await this.locks.runExclusive(`review:${guildId}:${ticketId}`, async () => {
+      if (this.db.getReviewByTicket(guildId, ticketId)) {
+        return { ok: false, error: 'Opinia dla tego ticketa została już wystawiona.' };
+      }
+
+      const guild =
+        this.client.guilds.cache.get(guildId) ||
+        (await this.client.guilds.fetch(guildId).catch(() => null));
+      if (!guild) {
+        return { ok: false, error: 'Bot nie jest już obecny na tym serwerze.' };
+      }
+
+      const guildConfig = this.db.getOrCreateGuildConfig(guild.id);
+      const exchangerId = ticket.claimedBy || ticket.closedBy || '0';
+      const exchangerUser =
+        exchangerId && exchangerId !== '0'
+          ? await this.client.users.fetch(exchangerId).catch(() => null)
+          : null;
+
+      const reviewsChannel = await this.resolveReviewsChannel(guild, guildConfig);
+      let sentMsg = null;
+
+      if (reviewsChannel) {
+        const reviewPayload = buildPublishedReviewPayload({
+          ticket,
+          authorUser: interaction.user,
+          exchangerUser,
+          exchangerId,
+          speedRating,
+          flowRating,
+          executionRating,
+          comment: cleanComment,
+          guild,
+        });
+
+        sentMsg = await reviewsChannel
+          .send({
+            ...reviewPayload,
+            allowedMentions: safeAllowedMentions(),
+          })
+          .catch((err) => {
+            this.logger.error('Błąd publikowania opinii na kanale #opinie:', err);
+            return null;
+          });
+      }
+
+      const saved = this.db.createTicketReview({
+        guildId: guild.id,
+        ticketId: ticket.id,
+        ticketNumber: ticket.ticketNumber,
+        authorId: interaction.user.id,
+        exchangerId,
+        speedRating,
+        flowRating,
+        executionRating,
+        comment: cleanComment || null,
+        messageId: sentMsg?.id || null,
+        channelId: reviewsChannel?.id || null,
+      });
+
+      if (!saved) {
+        if (sentMsg) await sentMsg.delete().catch(() => {});
+        return { ok: false, error: 'Opinia dla tego ticketa została już wcześniej zapisana.' };
+      }
+
+      this.db.logAudit(guild.id, ticket.id, interaction.user.id, 'REVIEW_SUBMITTED', {
+        exchangerId,
+        speedRating,
+        flowRating,
+        executionRating,
+        hasComment: Boolean(cleanComment),
+        channelId: reviewsChannel?.id || null,
+        messageId: sentMsg?.id || null,
+      });
+
+      if (sentMsg && reviewsChannel) {
+        await this.reviewsCounter?.recordReview(reviewsChannel);
+      }
+
+      // Zaktualizuj wiadomość DM z przyciskiem, aby oznaczyć ją jako wystawioną
+      if (interaction.message && typeof interaction.message.edit === 'function') {
+        const disabledPrompt = buildReviewPromptDmPayload({
+          guildName: guild.name,
+          ticket,
+          exchangerId,
+          exchangerLabel: exchangerUser ? exchangerUser.globalName || exchangerUser.username : null,
+          disabled: true,
+        });
+        await interaction.message.edit(disabledPrompt).catch(() => {});
+      }
+
+      const jumpUrl =
+        sentMsg && reviewsChannel
+          ? `https://discord.com/channels/${guild.id}/${reviewsChannel.id}/${sentMsg.id}`
+          : null;
+
+      return {
+        ok: true,
+        published: Boolean(sentMsg),
+        channelId: reviewsChannel?.id || null,
+        jumpUrl,
+      };
+    });
+
+    return lock.acquired
+      ? lock.result
+      : { ok: false, error: 'Trwa zapisywanie Twojej opinii — spróbuj ponownie za chwilę.' };
+  }
+
+  /**
+   * Rozwiązuje kanał #powitalnia (z zapisanego ID lub auto-wykrywania po nazwie: powitalnia / witamy / welcome).
+   */
+  async resolveWelcomeChannel(guild, guildConfig) {
+    if (!guild) return null;
+    const cfg = guildConfig || this.db.getOrCreateGuildConfig(guild.id);
+    let channel = null;
+
+    if (cfg.welcomeChannelId) {
+      channel =
+        guild.channels.cache.get(cfg.welcomeChannelId) ||
+        (await guild.channels.fetch(cfg.welcomeChannelId).catch(() => null));
+    }
+
+    if (!channel) {
+      await guild.channels.fetch().catch(() => {});
+      channel =
+        findExistingChannelBySlug(guild, ChannelType.GuildText, 'powitalnia') ||
+        findExistingChannelBySlug(guild, ChannelType.GuildText, 'witamy') ||
+        findExistingChannelBySlug(guild, ChannelType.GuildText, 'welcome');
+      if (channel && channel.id !== cfg.welcomeChannelId) {
+        this.db.updateGuildConfig(guild.id, { welcomeChannelId: channel.id });
+      }
+    }
+
+    return channel && channel.isTextBased() ? channel : null;
+  }
+
+  /**
+   * Wysyła kartę powitalną na #powitalnia, gdy nowy użytkownik dołączy na serwer.
+   */
+  async handleGuildMemberAdd(member) {
+    if (!member || !member.guild || member.user?.bot) return;
+    const guild = member.guild;
+    const guildConfig = this.db.getOrCreateGuildConfig(guild.id);
+    const welcomeChannel = await this.resolveWelcomeChannel(guild, guildConfig);
+    if (!welcomeChannel) return;
+
+    await guild.emojis.fetch().catch(() => {});
+    const payload = buildWelcomeCardPayload({ member, guild });
+    await welcomeChannel
+      .send({
+        ...payload,
+        allowedMentions: safeAllowedMentions({ users: [member.id] }),
+      })
+      .catch((err) => {
+        this.logger.warn(`Nie udało się wysłać wiadomości powitalnej na #${welcomeChannel.name}:`, err.message);
+      });
   }
 
   async sendLogNotification(guild, guildConfig, embedSpec, files = []) {

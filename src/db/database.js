@@ -43,6 +43,8 @@ class TicketDatabase {
         log_channel_id TEXT,
         legit_check_channel_id TEXT,
         legit_check_sticky_message_id TEXT,
+        reviews_channel_id TEXT,
+        welcome_channel_id TEXT,
         panel_banner_url TEXT,
         panel_title TEXT,
         raffle_seconds INTEGER NOT NULL DEFAULT ${LIMITS.DEFAULT_RAFFLE_SECONDS},
@@ -143,6 +145,26 @@ class TicketDatabase {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (guild_id, user_id)
       );
+
+      CREATE TABLE IF NOT EXISTS ticket_reviews (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        ticket_id INTEGER NOT NULL,
+        ticket_number INTEGER NOT NULL,
+        author_id TEXT NOT NULL,
+        exchanger_id TEXT NOT NULL,
+        speed_rating INTEGER NOT NULL,
+        flow_rating INTEGER NOT NULL,
+        execution_rating INTEGER NOT NULL,
+        comment TEXT,
+        message_id TEXT,
+        channel_id TEXT,
+        created_at INTEGER NOT NULL,
+        UNIQUE(guild_id, ticket_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_reviews_guild_exchanger
+        ON ticket_reviews(guild_id, exchanger_id);
     `);
 
     this.migrateSchema();
@@ -172,6 +194,8 @@ class TicketDatabase {
       'nolimit_role_id',
       'legit_check_channel_id',
       'legit_check_sticky_message_id',
+      'reviews_channel_id',
+      'welcome_channel_id',
     ]) {
       if (!names.has(roleCol)) {
         this.db.exec(`ALTER TABLE guild_configs ADD COLUMN ${roleCol} TEXT`);
@@ -397,6 +421,15 @@ class TicketDatabase {
         ORDER BY COALESCE(limit_grosze, 999999999) DESC, created_at ASC
         LIMIT 25
       `),
+      getReviewByTicket: this.db.prepare(`
+        SELECT * FROM ticket_reviews WHERE guild_id = ? AND ticket_id = ?
+      `),
+      insertTicketReview: this.db.prepare(`
+        INSERT INTO ticket_reviews (
+          guild_id, ticket_id, ticket_number, author_id, exchanger_id,
+          speed_rating, flow_rating, execution_rating, comment, message_id, channel_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `),
     };
   }
 
@@ -438,6 +471,8 @@ class TicketDatabase {
       logChannelId: row.log_channel_id,
       legitCheckChannelId: row.legit_check_channel_id || null,
       legitCheckStickyMessageId: row.legit_check_sticky_message_id || null,
+      reviewsChannelId: row.reviews_channel_id || null,
+      welcomeChannelId: row.welcome_channel_id || null,
       panelBannerUrl: row.panel_banner_url,
       panelTitle: row.panel_title,
       raffleSeconds: row.raffle_seconds,
@@ -509,6 +544,8 @@ class TicketDatabase {
       logChannelId: 'log_channel_id',
       legitCheckChannelId: 'legit_check_channel_id',
       legitCheckStickyMessageId: 'legit_check_sticky_message_id',
+      reviewsChannelId: 'reviews_channel_id',
+      welcomeChannelId: 'welcome_channel_id',
       panelBannerUrl: 'panel_banner_url',
       panelTitle: 'panel_title',
       raffleSeconds: 'raffle_seconds',
@@ -787,6 +824,52 @@ class TicketDatabase {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     }));
+  }
+
+  getReviewByTicket(guildId, ticketId) {
+    const row = this.stmts.getReviewByTicket.get(guildId, ticketId);
+    if (!row) return null;
+    return {
+      id: row.id,
+      guildId: row.guild_id,
+      ticketId: row.ticket_id,
+      ticketNumber: row.ticket_number,
+      authorId: row.author_id,
+      exchangerId: row.exchanger_id,
+      speedRating: row.speed_rating,
+      flowRating: row.flow_rating,
+      executionRating: row.execution_rating,
+      comment: row.comment || null,
+      messageId: row.message_id || null,
+      channelId: row.channel_id || null,
+      createdAt: row.created_at,
+    };
+  }
+
+  createTicketReview(data) {
+    const now = Date.now();
+    try {
+      this.stmts.insertTicketReview.run(
+        data.guildId,
+        data.ticketId,
+        data.ticketNumber,
+        data.authorId,
+        data.exchangerId,
+        data.speedRating,
+        data.flowRating,
+        data.executionRating,
+        data.comment || null,
+        data.messageId || null,
+        data.channelId || null,
+        now
+      );
+      return this.getReviewByTicket(data.guildId, data.ticketId);
+    } catch (err) {
+      if (String(err?.message || '').includes('UNIQUE')) {
+        return null;
+      }
+      throw err;
+    }
   }
 
   close() {
