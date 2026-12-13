@@ -52,6 +52,10 @@ class RaffleManager {
   }
 
   async startRaffle({ channel, ticket, initiatorMember, guildConfig }) {
+    if (ticket.categoryType === 'support') {
+      return { ok: false, error: 'Tickety pomocy nie używają losowania — przejmij ticket bezpośrednio.' };
+    }
+
     if (this.activeRaffles.has(ticket.id)) {
       return { ok: false, error: 'Losowanie przejęcia tego ticketa już trwa!' };
     }

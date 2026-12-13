@@ -214,6 +214,12 @@ function createInteractionHandler(ctx) {
 
       if (action === 'claim') {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        if (ticket.categoryType === 'support') {
+          const result = await ticketService.handleDirectClaim(interaction, ticket, guildConfig);
+          return interaction.editReply({
+            content: result.ok ? '✅ Przejąłeś ticket pomocy!' : `❌ ${result.error}`,
+          });
+        }
         const result = await raffleManager.startRaffle({
           channel: interaction.channel,
           ticket,

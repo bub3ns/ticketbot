@@ -29,6 +29,7 @@ const {
   getEligibleLimitRoles,
   getGuildLimitRoles,
   isAdmin,
+  isSeller,
   resolveSellerLimitGrosze,
 } = require('../security/permissions');
 const { calculateExchange } = require('./calculator');
@@ -37,6 +38,7 @@ const {
   buildLegitCheckInfoPayload,
   buildPublishedReviewPayload,
   buildReviewPromptDmPayload,
+  buildTicketClaimedPayload,
   buildTicketCompletedVouchPayload,
   buildTicketSummaryComponents,
   buildWelcomeCardPayload,
@@ -470,6 +472,50 @@ class TicketService {
     }
   }
 
+  async handleDirectClaim(interaction, ticket, guildConfig) {
+    if (!isSeller(interaction.member, guildConfig)) {
+      return { ok: false, error: 'Tylko osoby z rolą **Realizator** (lub Administracja) mogą przejmować tickety.' };
+    }
+
+    if (ticket.creatorId === interaction.member.id) {
+      return { ok: false, error: 'Nie możesz przejąć własnego ticketa.' };
+    }
+
+    if (ticket.status !== 'OPEN' || ticket.claimedBy) {
+      return { ok: false, error: 'Ten ticket jest już przejęty lub zamknięty.' };
+    }
+
+    const lock = await this.locks.runExclusive(`ticket:${ticket.id}`, async () => {
+      const fresh = this.db.getTicketById(ticket.guildId, ticket.id);
+      if (!fresh || fresh.status !== 'OPEN' || fresh.claimedBy) {
+        return { ok: false, error: 'Ten ticket jest już przejęty lub zamknięty.' };
+      }
+
+      const claimed = this.db.claimTicket(ticket.guildId, ticket.id, interaction.member.id);
+      if (!claimed) {
+        return { ok: false, error: 'Ten ticket jest już przejęty lub zamknięty.' };
+      }
+
+      this.db.logAudit(ticket.guildId, ticket.id, interaction.member.id, 'TICKET_CLAIMED', {
+        direct: true,
+      });
+
+      await this.handleClaimWinner({
+        channel: interaction.channel,
+        guildId: ticket.guildId,
+        ticketId: ticket.id,
+        winnerId: interaction.member.id,
+      });
+
+      return { ok: true };
+    });
+
+    if (!lock.acquired) {
+      return { ok: false, error: 'Na tym tickecie wykonywana jest właśnie inna operacja.' };
+    }
+    return lock.result;
+  }
+
   async handleClaimWinner({ channel, guildId, ticketId, winnerId }) {
     const ticket = this.db.getTicketById(guildId, ticketId);
     if (!ticket) return;
@@ -491,15 +537,15 @@ class TicketService {
     // 2. Odetnij widoczność kanału wszystkim pozostałym realizatorom (zostaje tylko zwycięzca, klient i admin)
     await this.hideChannelFromOtherSellers(channel, guildConfig);
 
-    const em = createEmojiResolver(channel.guild);
-    const embed = new EmbedBuilder()
-      .setColor(COLORS.SUCCESS_GREEN)
-      .setDescription(`${em.uiText('success')} Ticket został przejęty przez <@${winnerId}>. Możesz teraz bezpiecznie przejść do wymiany.`);
+    const claimedPayload = buildTicketClaimedPayload({
+      ticket,
+      winnerId,
+      guild: channel.guild,
+    });
 
     await channel
       .send({
-        content: `<@${ticket.creatorId}> <@${winnerId}>`,
-        embeds: [embed],
+        ...claimedPayload,
         allowedMentions: safeAllowedMentions({ users: [ticket.creatorId, winnerId] }),
       })
       .catch(() => { });
@@ -539,9 +585,13 @@ class TicketService {
       }
 
       const em = createEmojiResolver(interaction.guild);
+      const unclaimMessage =
+        ticket.categoryType === 'support'
+          ? `${em.uiText('hammer')} Ticket został odprzejęty przez <@${interaction.user.id}> i ponownie oczekuje na moderatora.`
+          : `${em.uiText('hammer')} Ticket został odprzejęty przez <@${interaction.user.id}> i jest ponownie dostępny dla wymieniających.`;
       const embed = new EmbedBuilder()
         .setColor(COLORS.WARN_YELLOW)
-        .setDescription(`${em.uiText('hammer')} Ticket został odprzejęty przez <@${interaction.user.id}> i jest ponownie dostępny dla wymieniających.`);
+        .setDescription(unclaimMessage);
 
       await interaction.channel.send({
         embeds: [embed],
@@ -685,6 +735,12 @@ class TicketService {
   }
 
   async handleCompleteTransaction(interaction, ticket, guildConfig) {
+    if (ticket.categoryType === 'support') {
+      return {
+        ok: false,
+        error: 'Tickety pomocy nie mają opcji oznaczania jako zrealizowane — po rozwiązaniu sprawy po prostu zamknij ticket.',
+      };
+    }
     if (ticket.status === 'CLOSED') {
       return { ok: false, error: 'Ten ticket jest już zamknięty.' };
     }

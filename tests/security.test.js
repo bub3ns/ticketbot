@@ -993,3 +993,129 @@ test('Welcomer builds clean Components V2 card without images with member count 
   // Ensure no MediaGallery (type 12) images exist
   assert.equal(json.components.some((c) => c.type === 12), false);
 });
+
+test('Support ticket uses Zgłaszający + Oczekuje na moderatora and claims directly without raffle', async () => {
+  const { RaffleManager } = require('../src/services/raffle');
+  const { TicketDatabase } = require('../src/db/database');
+
+  const supportSummary = buildTicketSummaryComponents({
+    id: 10,
+    ticketNumber: 5,
+    creatorId: '111111111111111111',
+    categoryType: 'support',
+    subject: 'Problem z kontem',
+    details: 'Potrzebuję pomocy moderatora',
+    status: 'OPEN',
+  });
+  const supportJson = JSON.stringify(supportSummary[0].toJSON());
+  assert.ok(supportJson.includes('**Zgłaszający:** <@111111111111111111>'));
+  assert.equal(supportJson.includes('**Klient:**'), false);
+  assert.ok(supportJson.includes('`Oczekuje na moderatora`'));
+  assert.equal(supportJson.includes('`Oczekuje na wymieniającego`'), false);
+  assert.ok(supportJson.includes('Zarządzaj ticketem...'));
+  assert.equal(supportJson.includes('Ticket #5'), false);
+  assert.equal(supportJson.includes('Oznacz jako zrealizowane'), false);
+
+  const supportOptions = supportSummary[0]
+    .toJSON()
+    .components.filter((c) => c.type === 1)[0]
+    .components[0].options.map((o) => o.value);
+  assert.deepEqual(supportOptions, ['claim', 'add_user', 'notify', 'unclaim', 'close']);
+
+  const exchangeSummary = buildTicketSummaryComponents({
+    id: 11,
+    ticketNumber: 6,
+    creatorId: '111111111111111111',
+    categoryType: 'exchange',
+    fromMethod: 'blik',
+    toMethod: 'paypal',
+    currencyCode: 'PLN',
+    amountOriginalCents: 5000,
+    amountGrosze: 5000,
+    status: 'OPEN',
+  });
+  const exchangeJson = JSON.stringify(exchangeSummary[0].toJSON());
+  assert.ok(exchangeJson.includes('Ticket #6 — Wymiana'));
+  assert.ok(exchangeJson.includes('**Klient:** <@111111111111111111>'));
+  assert.ok(exchangeJson.includes('`Oczekuje na wymieniającego`'));
+  assert.ok(exchangeJson.includes('Oznacz jako zrealizowane'));
+
+  // RaffleManager must reject support tickets
+  const raffle = new RaffleManager({ db: null, logger: console, onWinnerSelected: null });
+  const raffleRes = await raffle.startRaffle({
+    channel: null,
+    ticket: { id: 10, categoryType: 'support', status: 'OPEN', claimedBy: null, creatorId: '111' },
+    initiatorMember: { id: '222' },
+    guildConfig: {},
+  });
+  assert.equal(raffleRes.ok, false);
+
+  // TicketService.handleDirectClaim assigns support ticket immediately without raffle
+  const db = new TicketDatabase(':memory:');
+  try {
+    db.getOrCreateGuildConfig('g1');
+    const created = db.createTicket({
+      guildId: 'g1',
+      ticketNumber: 5,
+      channelId: 'ch5',
+      creatorId: '111',
+      categoryType: 'support',
+      subject: 'Pomoc',
+      details: 'Opis problemu',
+    });
+
+    const sentMessages = [];
+    const fakeChannel = {
+      guild: {
+        id: 'g1',
+        roles: { everyone: { id: 'g1' }, cache: new Map() },
+        emojis: { cache: new Map() },
+      },
+      permissionOverwrites: { edit: async () => {} },
+      send: async (payload) => {
+        sentMessages.push(payload);
+        return { id: 'm2' };
+      },
+    };
+    const modMember = {
+      id: '222',
+      guild: { id: 'g1', ownerId: '999' },
+      permissions: { has: () => true },
+      roles: { cache: new Map() },
+    };
+    const svc = new TicketService({
+      client: { user: { id: 'bot1' } },
+      db,
+      logger: { warn: () => {}, error: () => {}, info: () => {} },
+      locks: new KeyedLock(),
+      raffleManager: raffle,
+    });
+
+    const claimRes = await svc.handleDirectClaim(
+      { member: modMember, channel: fakeChannel },
+      created,
+      { sellerRoleId: null, adminRoleId: null }
+    );
+    assert.equal(claimRes.ok, true);
+
+    const updated = db.getTicketById('g1', created.id);
+    assert.equal(updated.status, 'CLAIMED');
+    assert.equal(updated.claimedBy, '222');
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0].flags, MessageFlags.IsComponentsV2);
+    const claimedJson = JSON.stringify(sentMessages[0].components.map((c) => c.toJSON()));
+    assert.ok(claimedJson.includes('**Ticket został przejęty przez:** <@222>'));
+    assert.equal(claimedJson.includes('przejść do wymiany'), false);
+    assert.equal(claimedJson.includes('<@222>.'), false);
+
+    // Support tickets cannot be marked as completed via handleCompleteTransaction
+    const compRes = await svc.handleCompleteTransaction(
+      { member: modMember, user: { id: '222' }, channel: fakeChannel },
+      updated,
+      { sellerRoleId: null, adminRoleId: null }
+    );
+    assert.equal(compRes.ok, false);
+  } finally {
+    db.close();
+  }
+});

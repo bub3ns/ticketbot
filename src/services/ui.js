@@ -530,19 +530,21 @@ function buildTicketSummaryComponents(ticket, { mentionLine = null, guild = null
     title: 'Ticket',
     hasExchangeForm: false,
   };
+  const isSupport = ticket.categoryType === 'support' || !category.hasExchangeForm;
   const isClosed = ticket.status === 'CLOSED';
   const isCompleted = ticket.status === 'COMPLETED';
 
-  let statusText = '`Oczekuje na wymieniającego`';
+  let statusText = isSupport ? '`Oczekuje na moderatora`' : '`Oczekuje na wymieniającego`';
   if (isClosed) {
     statusText = '`ZAMKNIĘTY`';
   } else if (isCompleted) {
-    statusText = `${em.uiText('success')} \`ZAKOŃCZONA WYMIANA\`${ticket.claimedBy ? ` (<@${ticket.claimedBy}>)` : ''}`;
+    statusText = `${em.uiText('success')} \`${isSupport ? 'ROZWIĄZANY' : 'ZAKOŃCZONA WYMIANA'}\`${ticket.claimedBy ? ` (<@${ticket.claimedBy}>)` : ''}`;
   } else if (ticket.claimedBy) {
     statusText = `Przejęty przez <@${ticket.claimedBy}> ${em.uiText('success')}`;
   }
 
-  const detailLines = [`> ${em.uiText('user')} **Klient:** <@${ticket.creatorId}>`];
+  const creatorLabel = isSupport ? 'Zgłaszający' : 'Klient';
+  const detailLines = [`> ${em.uiText('user')} **${creatorLabel}:** <@${ticket.creatorId}>`];
 
   if (category.hasExchangeForm && ticket.fromMethod && ticket.toMethod && ticket.amountOriginalCents) {
     const cur = CURRENCY_MAP.get(ticket.currencyCode || 'PLN') || CURRENCIES[0];
@@ -582,25 +584,42 @@ function buildTicketSummaryComponents(ticket, { mentionLine = null, guild = null
 
   const options = [
     new StringSelectMenuOptionBuilder().setLabel('Przejmij ticketa').setValue('claim').setEmoji(em.uiComp('timer')),
-    new StringSelectMenuOptionBuilder().setLabel('Oznacz jako zrealizowane').setValue('complete').setEmoji(em.uiComp('success')),
+    ...(isSupport
+      ? []
+      : [
+          new StringSelectMenuOptionBuilder()
+            .setLabel('Oznacz jako zrealizowane')
+            .setValue('complete')
+            .setEmoji(em.uiComp('success')),
+        ]),
     new StringSelectMenuOptionBuilder().setLabel('Dodaj osobę').setValue('add_user').setEmoji(em.uiComp('user')),
-    new StringSelectMenuOptionBuilder().setLabel('Powiadom Wymieniającego').setValue('notify').setEmoji(em.uiComp('bell')),
+    new StringSelectMenuOptionBuilder()
+      .setLabel(isSupport ? 'Powiadom Moderatora' : 'Powiadom Wymieniającego')
+      .setValue('notify')
+      .setEmoji(em.uiComp('bell')),
     new StringSelectMenuOptionBuilder().setLabel('Odprzejmij ticketa').setValue('unclaim').setEmoji(em.uiComp('hammer')),
     new StringSelectMenuOptionBuilder().setLabel('Zamknij ticketa').setValue('close').setEmoji(em.uiComp('shield')),
   ];
 
   const manageMenu = new StringSelectMenuBuilder()
     .setCustomId(`ticket:manage:${ticket.id}`)
-    .setPlaceholder('Zarządzaj wymianą...')
+    .setPlaceholder(isSupport ? 'Zarządzaj ticketem...' : 'Zarządzaj wymianą...')
     .setDisabled(isClosed)
     .addOptions(options);
 
-  const container = new ContainerBuilder()
-    .setAccentColor(isCompleted ? COLORS.SUCCESS_GREEN : COLORS.BRAND_PURPLE)
-    .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(`### ${em.uiText('ticket')} Ticket #${ticket.ticketNumber} — ${category.title}`)
-    )
-    .addSeparatorComponents(smallDivider())
+  const container = new ContainerBuilder().setAccentColor(
+    isCompleted ? COLORS.SUCCESS_GREEN : COLORS.BRAND_PURPLE
+  );
+
+  if (!isSupport) {
+    container
+      .addTextDisplayComponents(
+        new TextDisplayBuilder().setContent(`### ${em.uiText('ticket')} Ticket #${ticket.ticketNumber} — ${category.title}`)
+      )
+      .addSeparatorComponents(smallDivider());
+  }
+
+  container
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(detailLines.join('\n')))
     .addSeparatorComponents(smallDivider());
 
@@ -625,6 +644,40 @@ function buildTicketSummaryComponents(ticket, { mentionLine = null, guild = null
   components.push(container);
 
   return components;
+}
+
+/**
+ * Karta Components V2 wysyłana na kanale ticketa po przejęciu go przez moderatora / wymieniającego.
+ */
+function buildTicketClaimedPayload({ ticket, winnerId, guild = null }) {
+  const em = createEmojiResolver(guild);
+  const isSupport = ticket?.categoryType === 'support';
+  const noteLine = isSupport
+    ? `> ${em.uiText('info')} **Moderator wkrótce pomoże Ci w rozwiązaniu sprawy.**`
+    : `> ${em.uiText('info')} **Możesz teraz bezpiecznie przejść do wymiany.**`;
+
+  const container = new ContainerBuilder()
+    .setAccentColor(COLORS.BRAND_PURPLE)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        [`> ${em.uiText('success')} **Ticket został przejęty przez:** <@${winnerId}>`, noteLine].join('\n')
+      )
+    )
+    .addSeparatorComponents(smallDivider())
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+    );
+
+  const components = [];
+  if (ticket?.creatorId) {
+    components.push(new TextDisplayBuilder().setContent(`<@${ticket.creatorId}> <@${winnerId}>`));
+  }
+  components.push(container);
+
+  return {
+    components,
+    flags: MessageFlags.IsComponentsV2,
+  };
 }
 
 /**
@@ -1175,6 +1228,7 @@ module.exports = {
   buildAddUserModal,
   buildLegitCheckModal,
   buildTicketSummaryComponents,
+  buildTicketClaimedPayload,
   buildRaffleEmbed,
   buildRaffleComponents,
   buildCompletedTicketComponents,
