@@ -71,10 +71,10 @@ const DEBOUNCE_MS = 1_500;
 const MAX_SCAN_PAGES = 50; // do 5 000 wiadomości w historii kanału
 
 /**
- * Usuwa końcowy licznik w formacie "→1234" z nazwy kanału.
+ * Usuwa końcowy licznik w formacie "→1234" lub "->1234" z nazwy kanału.
  */
 function stripCounterSuffix(channelName) {
-  return String(channelName || '').replace(/\s*→\s*\d+$/u, '').trim();
+  return String(channelName || '').replace(/\s*(?:→|->)\s*\d+$/u, '').trim();
 }
 
 /**
@@ -120,12 +120,37 @@ class LegitCheckCounter {
     return typeof st?.count === 'number' ? st.count : null;
   }
 
+  loadPersistedRenameTimestamps(guildId) {
+    if (typeof this.db?.getMeta !== 'function') return [];
+    try {
+      const raw = this.db.getMeta(`legit_rename_ts:${guildId}`);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      const now = Date.now();
+      return parsed
+        .map((n) => Number(n))
+        .filter((ts) => Number.isFinite(ts) && now - ts < RENAME_WINDOW_MS);
+    } catch {
+      return [];
+    }
+  }
+
+  savePersistedRenameTimestamps(guildId, timestamps) {
+    if (typeof this.db?.setMeta !== 'function') return;
+    try {
+      this.db.setMeta(`legit_rename_ts:${guildId}`, JSON.stringify(timestamps));
+    } catch {
+      // Ignoruj błąd zapisu metadanych (nie blokuj działania bota)
+    }
+  }
+
   getGuildState(guildId) {
     let st = this.state.get(guildId);
     if (!st) {
       st = {
         count: null,
-        renameTimestamps: [],
+        renameTimestamps: this.loadPersistedRenameTimestamps(guildId),
         timer: null,
         channelId: null,
         syncing: false,
@@ -340,9 +365,30 @@ class LegitCheckCounter {
       return;
     }
 
-    await channel.setName(desiredName, `Automatyczny licznik Legit Checków: ${st.count}`);
-    st.renameTimestamps.push(Date.now());
-    this.logger?.info(`Zaktualizowano licznik Legit Checków: #${desiredName}`);
+    try {
+      await channel.setName(desiredName, `Automatyczny licznik Legit Checków: ${st.count}`);
+      st.renameTimestamps.push(Date.now());
+      this.savePersistedRenameTimestamps(guild.id, st.renameTimestamps);
+      this.logger?.info(`Zaktualizowano licznik Legit Checków: #${desiredName}`);
+    } catch (err) {
+      const retryAfterMs =
+        typeof err?.retryAfter === 'number'
+          ? Math.ceil(err.retryAfter * 1000) + 2_000
+          : typeof err?.data?.retry_after === 'number'
+            ? Math.ceil(err.data.retry_after * 1000) + 2_000
+            : 60_000;
+      this.logger?.warn(
+        `Nie udało się od razu zmienić nazwy kanału #${channel.name} na #${desiredName} (${err?.message || err}) — ponawiam za ${Math.ceil(retryAfterMs / 1000)}s.`
+      );
+      if (st.timer) {
+        clearTimeout(st.timer);
+      }
+      st.timer = setTimeout(() => {
+        st.timer = null;
+        this.applyRename(guild, channelId).catch(() => {});
+      }, Math.max(5_000, Math.min(retryAfterMs, RENAME_WINDOW_MS)));
+      if (typeof st.timer.unref === 'function') st.timer.unref();
+    }
   }
 
   shutdown() {

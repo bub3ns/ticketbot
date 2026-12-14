@@ -45,14 +45,22 @@ const {
   formatLegitCheckText,
   isAutoVouchAllowed,
   isExchangeCompletedReason,
+  isTicketEligibleForReview,
   matchesLegitCheckPattern,
 } = require('./ui');
 const { generateTranscriptAttachment } = require('./transcript');
 const { matchesGeneralLegitCheckFormat } = require('./legitCounter');
-const { findExistingChannelBySlug } = require('./serverSetup');
+const {
+  buildTicketSafetyAlertPayload,
+  evaluateTicketSafety,
+} = require('./safetyChecks');
+const {
+  findExistingChannelBySlug,
+  findPriceTierCategoryByAmount,
+} = require('./serverSetup');
 
 class TicketService {
-  constructor({ client, db, logger, locks, raffleManager, legitCounter = null, reviewsCounter = null }) {
+  constructor({ client, db, logger, locks, raffleManager, legitCounter = null, reviewsCounter = null, workerPool = null }) {
     this.client = client;
     this.db = db;
     this.logger = logger;
@@ -60,40 +68,77 @@ class TicketService {
     this.raffleManager = raffleManager;
     this.legitCounter = legitCounter;
     this.reviewsCounter = reviewsCounter;
+    this.workerPool = workerPool;
     this.stickyRefreshPending = new Map();
   }
 
   /**
    * Dobiera kategorię Discord dla nowo otwieranego ticketa:
-   * - Wymiana: 5 progów cenowych w PLN (0->20, 20->50, 50->100, 100->200, 200+)
-   * - Pomoc: kategoria otherCategoryId
+   * - Wymiana: 7 progów cenowych w PLN (0-20, 20-50, 50-100, 100-200, 200-500, 500-1000, 1000+)
+   *   z automatycznym wykrywaniem istniejących kategorii po nazwie (np. "(0-20) PLN", "(20-50) PLN", "(1000+) PLN"),
+   *   gdy ID kategorii nie zostały jeszcze ręcznie zapisane w konfiguracji bazy danych.
+   * - Pomoc: kategoria otherCategoryId lub automatycznie wykryta kategoria "Pomoc".
    */
   resolveTargetCategoryId(guild, guildConfig, categoryType, amountPlnGrosze) {
-    let preferredId = null;
+    const isValidCategory = (id) => {
+      if (!id || !guild?.channels?.cache) return false;
+      const ch = guild.channels.cache.get(id);
+      return Boolean(ch && ch.type === ChannelType.GuildCategory);
+    };
 
     if (categoryType === 'exchange') {
       const amountPln = typeof amountPlnGrosze === 'number' ? amountPlnGrosze / 100 : 0;
-      if (amountPln <= 20 && guildConfig.buyTier1CategoryId) {
-        preferredId = guildConfig.buyTier1CategoryId;
-      } else if (amountPln <= 50 && guildConfig.buyTier2CategoryId) {
-        preferredId = guildConfig.buyTier2CategoryId;
-      } else if (amountPln <= 100 && guildConfig.buyTier3CategoryId) {
-        preferredId = guildConfig.buyTier3CategoryId;
-      } else if (amountPln <= 200 && guildConfig.buyTier4CategoryId) {
-        preferredId = guildConfig.buyTier4CategoryId;
-      } else if (guildConfig.buyTier5CategoryId) {
-        preferredId = guildConfig.buyTier5CategoryId;
+
+      // 1. Najpierw sprawdź jawnie zapisane ID kategorii dla dokładnego progu (0-20 .. 1000+)
+      let exactConfiguredId = null;
+      if (amountPln <= 20) {
+        exactConfiguredId = guildConfig.buyTier1CategoryId;
+      } else if (amountPln <= 50) {
+        exactConfiguredId = guildConfig.buyTier2CategoryId;
+      } else if (amountPln <= 100) {
+        exactConfiguredId = guildConfig.buyTier3CategoryId;
+      } else if (amountPln <= 200) {
+        exactConfiguredId = guildConfig.buyTier4CategoryId;
+      } else if (amountPln <= 500) {
+        exactConfiguredId = guildConfig.buyTier5CategoryId;
+      } else if (amountPln <= 1000) {
+        exactConfiguredId = guildConfig.buyTier6CategoryId;
+      } else {
+        exactConfiguredId = guildConfig.buyTier7CategoryId;
       }
-    } else if (guildConfig.otherCategoryId) {
-      preferredId = guildConfig.otherCategoryId;
+
+      if (isValidCategory(exactConfiguredId)) {
+        return exactConfiguredId;
+      }
+
+      // 2. Automatyczne dopasowanie istniejących kategorii na serwerze po zakresie cenowym w nazwie
+      //    (np. "(0-20) PLN", "(20-50) PLN", "(50-100) PLN", "(100-200) PLN", "(200-500) PLN", "(500-1000) PLN", "(1000+) PLN")
+      const autoMatched = findPriceTierCategoryByAmount(guild, amountPln);
+      if (autoMatched) {
+        return autoMatched.id;
+      }
+
+      // 3. Fallback dla starszych konfiguracji 5-progowych (buyTier5CategoryId = 200+) oraz defaultCategoryId
+      if (amountPln > 200 && isValidCategory(guildConfig.buyTier5CategoryId)) {
+        return guildConfig.buyTier5CategoryId;
+      }
+      if (isValidCategory(guildConfig.defaultCategoryId)) {
+        return guildConfig.defaultCategoryId;
+      }
+      return null;
     }
 
-    const candidateIds = [preferredId, guildConfig.defaultCategoryId].filter(Boolean);
-    for (const id of candidateIds) {
-      const ch = guild.channels.cache.get(id);
-      if (ch && ch.type === ChannelType.GuildCategory) {
-        return ch.id;
-      }
+    if (isValidCategory(guildConfig.otherCategoryId)) {
+      return guildConfig.otherCategoryId;
+    }
+
+    const autoSupport = findExistingChannelBySlug(guild, ChannelType.GuildCategory, 'pomoc');
+    if (autoSupport) {
+      return autoSupport.id;
+    }
+
+    if (isValidCategory(guildConfig.defaultCategoryId)) {
+      return guildConfig.defaultCategoryId;
     }
     return null;
   }
@@ -429,6 +474,32 @@ class TicketService {
             roles: allowedRoleIds,
           }),
         });
+
+        // Transakcyjny Safety Check dla nowych ticketów wymiany (alert przy nowym koncie, wysokiej kwocie, PSC bez paragonu itp.)
+        if (category.id === 'exchange') {
+          const safety = evaluateTicketSafety({
+            db: this.db,
+            guildId: guild.id,
+            user,
+            amountPlnGrosze,
+            fromMethod,
+            toMethod,
+          });
+          if (safety.warnings.length > 0) {
+            const alertPayload = buildTicketSafetyAlertPayload(safety, guild);
+            await channel
+              .send({
+                ...alertPayload,
+                allowedMentions: safeAllowedMentions(),
+              })
+              .catch(() => {});
+            this.db.logAudit(guild.id, ticket.id, user.id, 'SAFETY_ALERT', {
+              riskLevel: safety.riskLevel,
+              score: safety.score,
+              codes: safety.warnings.map((w) => w.code),
+            });
+          }
+        }
 
         this.db.updateTicketMessages(guild.id, ticket.id, mainMsg.id, null);
         this.db.logAudit(guild.id, ticket.id, user.id, 'TICKET_CREATED', {
@@ -800,6 +871,9 @@ class TicketService {
       // Odblokuj klientowi pisanie na #legit-check na czas wystawienia opinii (jeśli kanał jest read-only dla @everyone)
       await this.grantLegitCheckWriteAccess(interaction.guild, guildConfig, ticket.creatorId);
 
+      // Wyślij klientowi na DM wiadomość z przyciskiem "⭐ Wystaw opinię" od razu po oznaczeniu wymiany jako zrealizowanej
+      await this.sendReviewPromptToClient(interaction.guild, updated, interaction.user);
+
       await this.sendLogNotification(interaction.guild, guildConfig, {
         title: `✅ Zakończono wymianę — Ticket #${ticket.ticketNumber}`,
         color: COLORS.SUCCESS_GREEN,
@@ -927,6 +1001,9 @@ class TicketService {
         messageId: sentMsg.id,
       });
 
+      // Zareaguj ikoną sukcesu pod automatycznie wystawionym Legit Checkiem
+      await this.reactSuccessOnLegitCheck(guild, legitChannel, sentMsg);
+
       // Zaktualizuj przyciski pod wiadomością w tickecie (wyłącz "Wystaw automatycznie")
       const updated = this.db.getTicketById(ticket.guildId, ticket.id);
       const updatedPayload = buildTicketCompletedVouchPayload(
@@ -1003,7 +1080,9 @@ class TicketService {
       const transcriptFileName = `transcript-ticket-${fresh.ticketNumber}.html`;
       if (channel && channel.isTextBased()) {
         try {
-          const att = await generateTranscriptAttachment(channel, updated);
+          const att = await generateTranscriptAttachment(channel, updated, {
+            workerPool: this.workerPool,
+          });
           transcriptBuffer = att.attachment;
         } catch (err) {
           this.logger.error(`Błąd generowania transkryptu dla ticketa #${fresh.ticketNumber}:`, err);
@@ -1063,12 +1142,12 @@ class TicketService {
 
       if (channel && channel.isTextBased()) {
         const em = createEmojiResolver(guild);
-        // Jeśli powód zamknięcia to "Wymiana Zrealizowana", wyślij klientowi DM z przyciskiem otwierającym okienko opinii (1–5 ⭐)
-      if (isExchangeCompletedReason(reason)) {
-        await this.sendReviewPromptToClient(interaction.guild, updated, interaction.user);
-      }
+        // Fallback: jeśli DM z prośbą o opinię nie został jeszcze wysłany przy oznaczaniu jako zrealizowany, wyślij teraz
+        if (isTicketEligibleForReview(updated)) {
+          await this.sendReviewPromptToClient(guild, updated, actorUser);
+        }
 
-      const closingEmbed = new EmbedBuilder()
+        const closingEmbed = new EmbedBuilder()
           .setColor(COLORS.SUCCESS_GREEN)
           .setDescription(
             `${em.uiText('success')} Legit Check został zweryfikowany! Kanał zostanie automatycznie zamknięty za **${Math.max(1, Math.round(LIMITS.CLOSE_DELETE_DELAY_MS / 1000))}s**.`
@@ -1467,6 +1546,9 @@ class TicketService {
         messageId: sentMsg.id,
       });
 
+      // Zareaguj ikoną sukcesu pod Legit Checkiem wystawionym z modala
+      await this.reactSuccessOnLegitCheck(guild, legitChannel, sentMsg);
+
       const updatedCount = await this.legitCounter?.recordVouch(legitChannel, { updateSticky: false });
       await this.refreshLegitCheckStickyMessage(legitChannel, guildConfig, updatedCount);
 
@@ -1606,7 +1688,9 @@ class TicketService {
       let transcriptBuffer = null;
       let transcriptFileName = `transcript-ticket-${ticket.ticketNumber}.html`;
       try {
-        const att = await generateTranscriptAttachment(interaction.channel, updated);
+        const att = await generateTranscriptAttachment(interaction.channel, updated, {
+          workerPool: this.workerPool,
+        });
         transcriptBuffer = att.attachment;
         transcriptFileName = att.name;
       } catch (err) {
@@ -1699,6 +1783,29 @@ class TicketService {
     return lock.result;
   }
 
+  async reactSuccessOnLegitCheck(guild, legitChannel, sentMsg) {
+    if (!sentMsg?.id) return;
+    const em = createEmojiResolver(guild);
+    const reactEmoji = em.uiComp('success');
+    const emojiArg = typeof reactEmoji === 'string' ? reactEmoji : reactEmoji.id;
+
+    const tryReact = async (emoji) => {
+      if (typeof sentMsg.react === 'function') {
+        return sentMsg.react(emoji);
+      }
+      if (typeof legitChannel?.messages?.react === 'function') {
+        return legitChannel.messages.react(sentMsg.id, emoji);
+      }
+      const fetched = await legitChannel?.messages?.fetch?.(sentMsg.id).catch(() => null);
+      if (fetched && typeof fetched.react === 'function') {
+        return fetched.react(emoji);
+      }
+      return null;
+    };
+
+    await tryReact(emojiArg).catch(() => tryReact('✅').catch(() => {}));
+  }
+
   async grantLegitCheckWriteAccess(guild, guildConfig, userId) {
     if (!guildConfig?.legitCheckChannelId || !userId) return;
     const legitCh =
@@ -1753,16 +1860,24 @@ class TicketService {
   }
 
   /**
-   * Wysyła do klienta na DM wiadomość z przyciskiem "⭐ Wystaw opinię" po zamknięciu ticketa z powodem "Wymiana Zrealizowana".
+   * Wysyła do klienta na DM wiadomość z przyciskiem "⭐ Wystaw opinię" po oznaczeniu ticketa jako zrealizowany
+   * (z deduplikacją w bazie danych, aby jeden ticket wysyłał DM maksymalnie raz).
    */
   async sendReviewPromptToClient(guild, ticket, closedByUser = null) {
-    if (!guild || !ticket || !ticket.creatorId) return;
-    if (this.db.getReviewByTicket(guild.id, ticket.id)) return;
+    if (!guild || !ticket || !ticket.creatorId) return { ok: false, reason: 'invalid_args' };
+    if (this.db.getReviewByTicket(guild.id, ticket.id)) {
+      return { ok: false, reason: 'already_reviewed' };
+    }
+
+    const promptMetaKey = `review_prompt_sent:${guild.id}:${ticket.id}`;
+    if (typeof this.db?.getMeta === 'function' && this.db.getMeta(promptMetaKey)) {
+      return { ok: false, reason: 'already_sent' };
+    }
 
     const creatorUser = await this.client.users.fetch(ticket.creatorId).catch(() => null);
-    if (!creatorUser) return;
+    if (!creatorUser) return { ok: false, reason: 'user_not_found' };
 
-    const exchangerId = ticket.claimedBy || ticket.closedBy || closedByUser?.id || null;
+    const exchangerId = ticket.claimedBy || ticket.completedBy || ticket.closedBy || closedByUser?.id || null;
     let exchangerLabel = null;
     if (exchangerId) {
       const exUser =
@@ -1781,17 +1896,22 @@ class TicketService {
       disabled: false,
     });
 
-    await creatorUser
-      .send({
+    try {
+      await creatorUser.send({
         ...payload,
         allowedMentions: safeAllowedMentions(),
-      })
-      .catch((err) => {
-        this.logger.warn(
-          `Nie udało się wysłać DM z prośbą o opinię dla klienta ${ticket.creatorId} (Ticket #${ticket.ticketNumber}):`,
-          err.message
-        );
       });
+      if (typeof this.db?.setMeta === 'function') {
+        this.db.setMeta(promptMetaKey, String(Date.now()));
+      }
+      return { ok: true };
+    } catch (err) {
+      this.logger.warn(
+        `Nie udało się wysłać DM z prośbą o opinię dla klienta ${ticket.creatorId} (Ticket #${ticket.ticketNumber}):`,
+        err.message
+      );
+      return { ok: false, reason: err.message };
+    }
   }
 
   /**
@@ -1807,8 +1927,8 @@ class TicketService {
       return { ok: false, error: 'Tylko osoba, która utworzyła ten ticket, może wystawić do niego opinię.' };
     }
 
-    if (ticket.status !== 'CLOSED' || !isExchangeCompletedReason(ticket.closeReason)) {
-      return { ok: false, error: 'Opinia jest dostępna wyłącznie dla ticketów zamkniętych z powodem **Wymiana Zrealizowana**.' };
+    if (!isTicketEligibleForReview(ticket)) {
+      return { ok: false, error: 'Opinia jest dostępna wyłącznie dla zrealizowanych wymian.' };
     }
 
     const parseRating = (fieldId) => {
@@ -1841,7 +1961,7 @@ class TicketService {
       }
 
       const guildConfig = this.db.getOrCreateGuildConfig(guild.id);
-      const exchangerId = ticket.claimedBy || ticket.closedBy || '0';
+      const exchangerId = ticket.claimedBy || ticket.completedBy || ticket.closedBy || '0';
       const exchangerUser =
         exchangerId && exchangerId !== '0'
           ? await this.client.users.fetch(exchangerId).catch(() => null)

@@ -39,6 +39,8 @@ class TicketDatabase {
         buy_tier3_category_id TEXT,
         buy_tier4_category_id TEXT,
         buy_tier5_category_id TEXT,
+        buy_tier6_category_id TEXT,
+        buy_tier7_category_id TEXT,
         sell_category_id TEXT,
         other_category_id TEXT,
         log_channel_id TEXT,
@@ -215,6 +217,12 @@ class TicketDatabase {
     }
     if (!names.has('buy_tier5_category_id')) {
       this.db.exec('ALTER TABLE guild_configs ADD COLUMN buy_tier5_category_id TEXT');
+    }
+    if (!names.has('buy_tier6_category_id')) {
+      this.db.exec('ALTER TABLE guild_configs ADD COLUMN buy_tier6_category_id TEXT');
+    }
+    if (!names.has('buy_tier7_category_id')) {
+      this.db.exec('ALTER TABLE guild_configs ADD COLUMN buy_tier7_category_id TEXT');
     }
     for (const roleCol of [
       'limit20_role_id',
@@ -558,6 +566,8 @@ class TicketDatabase {
       buyTier3CategoryId: row.buy_tier3_category_id,
       buyTier4CategoryId: row.buy_tier4_category_id,
       buyTier5CategoryId: row.buy_tier5_category_id,
+      buyTier6CategoryId: row.buy_tier6_category_id || null,
+      buyTier7CategoryId: row.buy_tier7_category_id || null,
       sellCategoryId: row.sell_category_id,
       otherCategoryId: row.other_category_id,
       logChannelId: row.log_channel_id,
@@ -658,6 +668,8 @@ class TicketDatabase {
       buyTier3CategoryId: 'buy_tier3_category_id',
       buyTier4CategoryId: 'buy_tier4_category_id',
       buyTier5CategoryId: 'buy_tier5_category_id',
+      buyTier6CategoryId: 'buy_tier6_category_id',
+      buyTier7CategoryId: 'buy_tier7_category_id',
       sellCategoryId: 'sell_category_id',
       otherCategoryId: 'other_category_id',
       logChannelId: 'log_channel_id',
@@ -1061,6 +1073,122 @@ class TicketDatabase {
       totalSupport: Number(row?.total_support || 0),
       activeSupport: Number(row?.active_support || 0),
       closedSupport: Number(row?.closed_support || 0),
+    };
+  }
+
+  /**
+   * Sprawdza spójność bazy danych SQLite (PRAGMA integrity_check) na potrzeby Safety Checks.
+   */
+  checkIntegrity() {
+    const row = this.db.prepare('PRAGMA integrity_check').get();
+    const value = row ? Object.values(row)[0] : 'unknown';
+    return {
+      ok: String(value).toLowerCase() === 'ok',
+      result: String(value),
+    };
+  }
+
+  /**
+   * Statystyki klienta wykorzystywane przez transakcyjne Safety Checks (ocena ryzyka).
+   */
+  getClientSafetyHistory(guildId, userId, sinceMs = Date.now() - 24 * 60 * 60 * 1000) {
+    const row = this.db
+      .prepare(`
+        SELECT
+          COUNT(*) AS total_exchange,
+          SUM(CASE WHEN completed_at IS NOT NULL THEN 1 ELSE 0 END) AS completed_count,
+          SUM(CASE WHEN status IN ('OPEN', 'RAFFLING', 'CLAIMED', 'COMPLETED') THEN 1 ELSE 0 END) AS active_count,
+          SUM(CASE WHEN status = 'CLOSED' AND completed_at IS NULL AND created_at >= ? THEN 1 ELSE 0 END) AS recent_uncompleted,
+          COALESCE(SUM(CASE WHEN completed_at IS NOT NULL THEN amount_grosze ELSE 0 END), 0) AS total_volume_grosze
+        FROM tickets
+        WHERE guild_id = ? AND creator_id = ? AND category_type = 'exchange'
+      `)
+      .get(sinceMs, guildId, userId);
+
+    return {
+      totalExchangeCount: Number(row?.total_exchange || 0),
+      completedCount: Number(row?.completed_count || 0),
+      activeCount: Number(row?.active_count || 0),
+      recentUncompletedCount: Number(row?.recent_uncompleted || 0),
+      totalVolumeGrosze: Number(row?.total_volume_grosze || 0),
+    };
+  }
+
+  /**
+   * Pobiera listę zamówień wymiany (Orders) z bezpiecznymi filtrami parametryzowanymi i paginacją.
+   */
+  listOrders(guildId, { status = null, creatorId = null, claimerId = null, limit = 10, offset = 0 } = {}) {
+    const safeLimit = Math.max(1, Math.min(25, Math.floor(Number(limit) || 10)));
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+
+    const where = ["guild_id = ?", "category_type = 'exchange'"];
+    const params = [guildId];
+
+    if (status === 'ACTIVE') {
+      where.push("status IN ('OPEN', 'RAFFLING', 'CLAIMED', 'COMPLETED')");
+    } else if (status === 'QUEUE') {
+      where.push("status IN ('OPEN', 'RAFFLING')");
+    } else if (status && ['OPEN', 'RAFFLING', 'CLAIMED', 'COMPLETED', 'CLOSED'].includes(status)) {
+      where.push('status = ?');
+      params.push(status);
+    }
+
+    if (creatorId) {
+      where.push('creator_id = ?');
+      params.push(creatorId);
+    }
+    if (claimerId) {
+      where.push('claimed_by = ?');
+      params.push(claimerId);
+    }
+
+    const whereSql = where.join(' AND ');
+    const countRow = this.db.prepare(`SELECT COUNT(*) AS cnt FROM tickets WHERE ${whereSql}`).get(...params);
+    const rows = this.db
+      .prepare(`SELECT * FROM tickets WHERE ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`)
+      .all(...params, safeLimit, safeOffset);
+
+    return {
+      total: Number(countRow?.cnt || 0),
+      items: rows.map((r) => this.mapTicketRow(r)),
+    };
+  }
+
+  getOrderByNumber(guildId, ticketNumber) {
+    const num = Math.floor(Number(ticketNumber));
+    if (!Number.isFinite(num) || num <= 0) return null;
+    const row = this.db
+      .prepare("SELECT * FROM tickets WHERE guild_id = ? AND ticket_number = ? AND category_type = 'exchange'")
+      .get(guildId, num);
+    return this.mapTicketRow(row);
+  }
+
+  getOrdersSummary(guildId) {
+    const row = this.db
+      .prepare(`
+        SELECT
+          COUNT(*) AS total_orders,
+          SUM(CASE WHEN status = 'OPEN' THEN 1 ELSE 0 END) AS open_count,
+          SUM(CASE WHEN status = 'RAFFLING' THEN 1 ELSE 0 END) AS raffling_count,
+          SUM(CASE WHEN status = 'CLAIMED' THEN 1 ELSE 0 END) AS claimed_count,
+          SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) AS completed_count,
+          SUM(CASE WHEN status = 'CLOSED' THEN 1 ELSE 0 END) AS closed_count,
+          SUM(CASE WHEN status = 'COMPLETED' AND vouch_sent = 0 THEN 1 ELSE 0 END) AS pending_vouch_count,
+          COALESCE(SUM(CASE WHEN completed_at IS NOT NULL THEN amount_grosze ELSE 0 END), 0) AS completed_volume_grosze
+        FROM tickets
+        WHERE guild_id = ? AND category_type = 'exchange'
+      `)
+      .get(guildId);
+
+    return {
+      totalOrders: Number(row?.total_orders || 0),
+      openCount: Number(row?.open_count || 0),
+      rafflingCount: Number(row?.raffling_count || 0),
+      claimedCount: Number(row?.claimed_count || 0),
+      completedCount: Number(row?.completed_count || 0),
+      closedCount: Number(row?.closed_count || 0),
+      pendingVouchCount: Number(row?.pending_vouch_count || 0),
+      completedVolumeGrosze: Number(row?.completed_volume_grosze || 0),
     };
   }
 

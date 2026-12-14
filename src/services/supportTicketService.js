@@ -25,6 +25,7 @@ const {
   buildSupportSummaryComponents,
 } = require('./ui');
 const { generateTranscriptAttachment } = require('./transcript');
+const { findExistingChannelBySlug } = require('./serverSetup');
 
 /**
  * Oddzielny, niezależny system ticketów pomocy ("Chciałbym otrzymać pomoc."):
@@ -35,11 +36,12 @@ const { generateTranscriptAttachment } = require('./transcript');
  * - dedykowane komunikaty (Zgłaszający / Moderator / Obsługujący) i opcjonalny osobny kanał logów pomocy.
  */
 class SupportTicketService {
-  constructor({ client, db, logger, locks }) {
+  constructor({ client, db, logger, locks, workerPool = null }) {
     this.client = client;
     this.db = db;
     this.logger = logger;
     this.locks = locks;
+    this.workerPool = workerPool;
   }
 
   formatSupportChannelName(ticketNumber) {
@@ -47,11 +49,22 @@ class SupportTicketService {
   }
 
   resolveSupportCategoryId(guild, guildConfig) {
-    const candidateIds = [guildConfig.otherCategoryId, guildConfig.defaultCategoryId].filter(Boolean);
-    for (const id of candidateIds) {
-      const ch = guild.channels.cache.get(id);
+    if (guildConfig.otherCategoryId && guild?.channels?.cache) {
+      const ch = guild.channels.cache.get(guildConfig.otherCategoryId);
       if (ch && ch.type === ChannelType.GuildCategory) {
         return ch.id;
+      }
+    }
+
+    const autoSupport = findExistingChannelBySlug(guild, ChannelType.GuildCategory, 'pomoc');
+    if (autoSupport) {
+      return autoSupport.id;
+    }
+
+    if (guildConfig.defaultCategoryId && guild?.channels?.cache) {
+      const fallback = guild.channels.cache.get(guildConfig.defaultCategoryId);
+      if (fallback && fallback.type === ChannelType.GuildCategory) {
+        return fallback.id;
       }
     }
     return null;
@@ -594,7 +607,9 @@ class SupportTicketService {
       let transcriptBuffer = null;
       let transcriptFileName = `transcript-pomoc-${ticket.ticketNumber}.html`;
       try {
-        const att = await generateTranscriptAttachment(interaction.channel, updated);
+        const att = await generateTranscriptAttachment(interaction.channel, updated, {
+          workerPool: this.workerPool,
+        });
         transcriptBuffer = att.attachment;
         transcriptFileName = att.name;
       } catch (err) {

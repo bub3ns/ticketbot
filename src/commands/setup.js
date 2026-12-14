@@ -11,6 +11,8 @@ const { COLORS, LIMITS } = require('../../config/defaults');
 const { getGuildLimitRoles, isAdmin } = require('../security/permissions');
 const {
   bootstrapFullServer,
+  findCategoryByPriceRange,
+  findExistingChannelBySlug,
   refreshExistingPanels,
   uploadServerIconsFromAssets,
 } = require('../services/serverSetup');
@@ -403,6 +405,16 @@ module.exports = {
 function buildConfigEmbed(cfg, guild) {
   const fmtRole = (id) => (id ? `<@&${id}>` : '`Brak`');
   const fmtChan = (id) => (id ? `<#${id}>` : '`Brak`');
+  const fmtTier = (id, min, max) => {
+    if (id) return `<#${id}>`;
+    const auto = findCategoryByPriceRange(guild, min, max);
+    return auto ? `<#${auto.id}> *(auto)*` : '`Brak`';
+  };
+  const fmtSupportCat = (id) => {
+    if (id) return `<#${id}>`;
+    const auto = findExistingChannelBySlug(guild, ChannelType.GuildCategory, 'pomoc');
+    return auto ? `<#${auto.id}> *(auto)*` : '`Brak`';
+  };
 
   const limitRoles = getGuildLimitRoles(guild, cfg);
   const limitRolesText =
@@ -431,12 +443,14 @@ function buildConfigEmbed(cfg, guild) {
       { name: 'Kanał Opinii (⭐)', value: fmtChan(cfg.reviewsChannelId), inline: true },
       { name: 'Kanał Powitalni (👋)', value: fmtChan(cfg.welcomeChannelId), inline: true },
       { name: '🔐 Zapisane role limitowe (dostęp wg kwoty & /newseller)', value: limitRolesText, inline: false },
-      { name: 'Wymiana (0→20)', value: fmtChan(cfg.buyTier1CategoryId), inline: true },
-      { name: 'Wymiana (20→50)', value: fmtChan(cfg.buyTier2CategoryId), inline: true },
-      { name: 'Wymiana (50→100)', value: fmtChan(cfg.buyTier3CategoryId), inline: true },
-      { name: 'Wymiana (100→200)', value: fmtChan(cfg.buyTier4CategoryId), inline: true },
-      { name: 'Wymiana (200+)', value: fmtChan(cfg.buyTier5CategoryId), inline: true },
-      { name: 'Pomoc', value: fmtChan(cfg.otherCategoryId), inline: true },
+      { name: 'Wymiana (0-20 PLN)', value: fmtTier(cfg.buyTier1CategoryId, 0, 20), inline: true },
+      { name: 'Wymiana (20-50 PLN)', value: fmtTier(cfg.buyTier2CategoryId, 20, 50), inline: true },
+      { name: 'Wymiana (50-100 PLN)', value: fmtTier(cfg.buyTier3CategoryId, 50, 100), inline: true },
+      { name: 'Wymiana (100-200 PLN)', value: fmtTier(cfg.buyTier4CategoryId, 100, 200), inline: true },
+      { name: 'Wymiana (200-500 PLN)', value: fmtTier(cfg.buyTier5CategoryId, 200, 500), inline: true },
+      { name: 'Wymiana (500-1000 PLN)', value: fmtTier(cfg.buyTier6CategoryId, 500, 1000), inline: true },
+      { name: 'Wymiana (1000+ PLN)', value: fmtTier(cfg.buyTier7CategoryId, 1000, Infinity), inline: true },
+      { name: 'Pomoc', value: fmtSupportCat(cfg.otherCategoryId), inline: true },
       { name: 'Losowanie / Max otwartych', value: `\`${cfg.raffleSeconds}s\` / \`${cfg.maxOpenTickets}\``, inline: true },
       { name: 'Blokuj po przejęciu / DM', value: `${cfg.lockOnClaim ? '`Tak`' : '`Nie`'} / ${cfg.dmTranscripts ? '`Tak`' : '`Nie`'}`, inline: true }
     )

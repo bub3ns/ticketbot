@@ -21,6 +21,7 @@ const { LegitCheckCounter } = require('./services/legitCounter');
 const { ReviewsCounter } = require('./services/reviewsCounter');
 const { TicketService } = require('./services/ticketService');
 const { SupportTicketService } = require('./services/supportTicketService');
+const { WorkerPool } = require('./services/workerPool');
 const { DEFAULT_AVATAR_PATH, DEFAULT_BANNER_PATH } = require('./services/ui');
 const { createInteractionHandler } = require('./handlers/interactionHandler');
 const { deployCommands } = require('./deploy-commands');
@@ -77,10 +78,27 @@ async function main() {
   process.on('exit', () => instanceLock.release());
 
   const db = new TicketDatabase(env.dbPath);
+  const integrity = db.checkIntegrity();
+  if (!integrity.ok) {
+    logger.error(`Safety Check SQLite NIEUDANY: ${integrity.result}`);
+  } else {
+    logger.info('Safety Check SQLite: PRAGMA integrity_check = OK');
+  }
   const recovered = db.recoverStaleRaffles();
   if (recovered > 0) {
     logger.warn(`Przywrócono ${recovered} zawieszonych losowań po restarcie do stanu OPEN.`);
   }
+
+  const workerPool = new WorkerPool({ logger });
+  logger.info(`Uruchomiono wielowątkową pulę Worker Threads (${workerPool.size} wątków roboczych).`);
+  workerPool
+    .ping()
+    .then((p) => {
+      logger.info(`Safety Check Worker Pool: OK (ping ${p.latencyMs}ms)`);
+    })
+    .catch((err) => {
+      logger.warn('Safety Check Worker Pool nie powiódł się:', err?.message || err);
+    });
 
   const baseIntents = [
     GatewayIntentBits.Guilds,
@@ -137,6 +155,7 @@ async function main() {
       raffleManager,
       legitCounter,
       reviewsCounter,
+      workerPool,
     });
 
     const supportTicketService = new SupportTicketService({
@@ -144,6 +163,7 @@ async function main() {
       db,
       logger,
       locks,
+      workerPool,
     });
 
     legitCounter.onCountSynced = (channel, count) =>
@@ -160,6 +180,7 @@ async function main() {
       supportTicketService,
       legitCounter,
       reviewsCounter,
+      workerPool,
     });
 
     client.once(Events.ClientReady, async (readyClient) => {
@@ -281,6 +302,11 @@ async function main() {
     activeRaffleManager?.shutdown();
     legitCounter.shutdown();
     reviewsCounter.shutdown();
+    try {
+      await workerPool.shutdown();
+    } catch {
+      // ignore
+    }
     try {
       await activeClient?.destroy();
     } catch {

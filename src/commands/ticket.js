@@ -237,7 +237,9 @@ module.exports = {
         });
       }
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const attachment = await generateTranscriptAttachment(interaction.channel, ticket);
+      const attachment = await generateTranscriptAttachment(interaction.channel, ticket, {
+        workerPool: ctx.workerPool,
+      });
       ctx.db.logAudit(
         interaction.guildId,
         supportTicket ? null : ticket.id,
