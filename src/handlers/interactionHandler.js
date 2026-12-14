@@ -14,10 +14,17 @@ const {
   buildFeesDetailPayload,
   buildLegitCheckModal,
   buildReviewModal,
+  buildSupportAddUserModal,
+  buildSupportCloseReasonModal,
   formatLegitCheckText,
   isExchangeCompletedReason,
 } = require('../services/ui');
-const { canCloseTicket, isSeller } = require('../security/permissions');
+const {
+  canCloseSupportTicket,
+  canCloseTicket,
+  isSeller,
+  isSupportStaff,
+} = require('../security/permissions');
 const { parseCurrencyAmount, safeAllowedMentions } = require('../security/sanitize');
 
 function parsePositiveInt(raw) {
@@ -55,8 +62,25 @@ function resolveVerifiedTicket(interaction, rawTicketId, db) {
   return ticket;
 }
 
+/**
+ * Zwraca zweryfikowany rekord ticketa pomocy dla bieżącego kanału i serwera (ochrona przed IDOR).
+ */
+function resolveVerifiedSupportTicket(interaction, rawTicketId, db) {
+  const ticketId = parsePositiveInt(rawTicketId);
+  if (!ticketId) return null;
+
+  const ticket = db.getSupportTicketById(interaction.guildId, ticketId);
+  if (!ticket) return null;
+
+  if (ticket.guildId !== interaction.guildId || ticket.channelId !== interaction.channelId) {
+    return null;
+  }
+
+  return ticket;
+}
+
 function createInteractionHandler(ctx) {
-  const { db, logger, rateLimiter, raffleManager, ticketService } = ctx;
+  const { db, logger, rateLimiter, raffleManager, ticketService, supportTicketService } = ctx;
 
   return async function handleInteraction(interaction) {
     const globalLimit = rateLimiter.consume(`global:${interaction.user.id}`, 12, 10_000);
@@ -181,6 +205,77 @@ function createInteractionHandler(ctx) {
 
       await interaction.showModal(modal);
       return undefined;
+    }
+
+    // C0) Dedykowane menu "Zarządzaj ticketem..." wewnątrz ticketa pomocy (oddzielny system od wymian)
+    if (customId.startsWith('support:manage:')) {
+      const rawTicketId = customId.slice('support:manage:'.length);
+      const supportTicket = resolveVerifiedSupportTicket(interaction, rawTicketId, db);
+      if (!supportTicket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono aktywnego ticketa pomocy dla tego kanału.');
+      }
+
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      const action = interaction.values?.[0];
+
+      if (action === 'notify') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const result = await supportTicketService.handleSupportNotify(interaction, supportTicket, guildConfig);
+        await supportTicketService.refreshSupportMainMessage(
+          interaction.channel,
+          db.getSupportTicketById(supportTicket.guildId, supportTicket.id)
+        );
+        return interaction.editReply({
+          content: result.ok ? '✅ Powiadomiono moderatora!' : `❌ ${result.error}`,
+        });
+      }
+
+      if (!isSupportStaff(interaction.member, guildConfig)) {
+        return safeEphemeralError(
+          interaction,
+          '❌ Tylko **Moderator**, **Realizator** lub **Administracja** mogą zarządzać ticketem pomocy.'
+        );
+      }
+
+      if (action === 'claim') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const result = await supportTicketService.handleSupportClaim(interaction, supportTicket, guildConfig);
+        return interaction.editReply({
+          content: result.ok ? '✅ Przejąłeś ticket pomocy!' : `❌ ${result.error}`,
+        });
+      }
+
+      if (action === 'unclaim') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const result = await supportTicketService.handleSupportUnclaim(interaction, supportTicket, guildConfig);
+        return interaction.editReply({
+          content: result.ok ? '✅ Odprzejęto ticket pomocy.' : `❌ ${result.error}`,
+        });
+      }
+
+      if (action === 'add_user') {
+        if (supportTicket.status === 'CLOSED') {
+          return safeEphemeralError(interaction, '❌ Ten ticket pomocy jest już zamknięty.');
+        }
+        await interaction.showModal(buildSupportAddUserModal(supportTicket.id));
+        return undefined;
+      }
+
+      if (action === 'close') {
+        if (supportTicket.status === 'CLOSED') {
+          return safeEphemeralError(interaction, '❌ Ten ticket pomocy jest już zamknięty.');
+        }
+        if (!canCloseSupportTicket(interaction.member, supportTicket, guildConfig)) {
+          return safeEphemeralError(
+            interaction,
+            '❌ Tylko przejmujący **Moderator / Obsługa** lub **Administracja** może zamknąć ten ticket pomocy.'
+          );
+        }
+        await interaction.showModal(buildSupportCloseReasonModal(supportTicket.id));
+        return undefined;
+      }
+
+      return safeEphemeralError(interaction, '❌ Nieznana akcja.');
     }
 
     // C) Menu "Zarządzaj wymianą" wewnątrz ticketa
@@ -501,6 +596,69 @@ function createInteractionHandler(ctx) {
         allowedMentions: safeAllowedMentions(),
       });
       return undefined;
+    }
+
+    // B0) Utworzenie ticketa pomocy z oddzielnego systemu ("Chciałbym otrzymać pomoc.")
+    if (customId === 'support:modal_create') {
+      const createRate = rateLimiter.consume(`create_support:${interaction.guildId}:${interaction.user.id}`, 3, 120_000);
+      if (!createRate.allowed) {
+        return safeEphemeralError(
+          interaction,
+          `⏳ Otwierasz tickety pomocy zbyt szybko. Spróbuj ponownie za **${Math.ceil(createRate.retryAfterMs / 1000)}s**.`
+        );
+      }
+
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await supportTicketService.createSupportTicketFromModal(interaction);
+      if (!result.ok) {
+        return interaction.editReply({ content: `❌ ${result.error}` });
+      }
+
+      return interaction.editReply({
+        content: `✅ Twój ticket pomocy został utworzony: <#${result.channel.id}>`,
+      });
+    }
+
+    // B0b) Dodanie osoby do ticketa pomocy
+    if (customId.startsWith('support:modal_add_user:')) {
+      const rawTicketId = customId.slice('support:modal_add_user:'.length);
+      const supportTicket = resolveVerifiedSupportTicket(interaction, rawTicketId, db);
+      if (!supportTicket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono ticketa pomocy dla tego kanału.');
+      }
+
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      if (!isSupportStaff(interaction.member, guildConfig)) {
+        return safeEphemeralError(
+          interaction,
+          '❌ Tylko **Moderator**, **Realizator** lub **Administracja** mogą dodawać osoby do ticketa pomocy.'
+        );
+      }
+
+      const selectedUsers = interaction.fields.getSelectedUsers('target_user');
+      const targetUser = selectedUsers?.first();
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await supportTicketService.handleSupportAddUser(interaction, supportTicket, guildConfig, targetUser);
+      return interaction.editReply({
+        content: result.ok ? `✅ Dodano <@${targetUser.id}> do ticketa pomocy.` : `❌ ${result.error}`,
+      });
+    }
+
+    // B0c) Zamknięcie ticketa pomocy z podaniem powodu
+    if (customId.startsWith('support:modal_close:')) {
+      const rawTicketId = customId.slice('support:modal_close:'.length);
+      const supportTicket = resolveVerifiedSupportTicket(interaction, rawTicketId, db);
+      if (!supportTicket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono ticketa pomocy dla tego kanału.');
+      }
+
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      const reason = interaction.fields.getTextInputValue('reason') || '';
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await supportTicketService.handleSupportClose(interaction, supportTicket, guildConfig, reason);
+      return interaction.editReply({
+        content: result.ok ? '✅ Ticket pomocy został zamknięty. Kanał zniknie za kilka sekund.' : `❌ ${result.error}`,
+      });
     }
 
     // B) Utworzenie ticketa z formularza

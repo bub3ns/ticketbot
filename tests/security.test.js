@@ -775,15 +775,52 @@ test('serverSetup matches decorated Polish/emoji channel names and prefers oldes
   assert.equal(found?.id, '1581376634341171111');
 });
 
-test('LegitCheckCounter formats channel names with →count, preserves slug matching, and counts +rep vouches accurately', () => {
+test('LegitCheckCounter formats channel names with →count, preserves slug matching, and counts +rep vouches accurately', async () => {
   const {
+    VALID_METHOD_LABELS,
+    parseLegitCheckMessage,
     stripCounterSuffix,
     formatLegitCounterChannelName,
     isCountableLegitCheckMessage,
     matchesGeneralLegitCheckFormat,
+    LegitCheckCounter,
   } = require('../src/services/legitCounter');
+  const { buildLegitCheckInfoPayload } = require('../src/services/ui');
   const { normalizeDiscordSlug, matchesDiscordSlug } = require('../src/services/serverSetup');
 
+  // All 14 methods from user screenshots are registered and valid on BOTH sides (from & to)
+  const all14Methods = [
+    'BLIK',
+    'KOD BLIK',
+    'PSC',
+    'PSC BEZ PARAGONU',
+    'MYPSC',
+    'PAYPAL',
+    'SKRILL',
+    'REVOLUT',
+    'ZEN',
+    'CRYPTO',
+    'LTC',
+    'BTC',
+    'SOL',
+    'ETH',
+  ];
+  assert.equal(VALID_METHOD_LABELS.size, 14);
+  for (let i = 0; i < all14Methods.length; i += 1) {
+    const from = all14Methods[i];
+    const to = all14Methods[(i + 1) % all14Methods.length];
+    const sample = `+rep @nick wymiana 67.00 PLN ${from} na ${to}`;
+    assert.equal(matchesGeneralLegitCheckFormat(sample), true, `Expected valid pattern for ${from} -> ${to}`);
+    const parsed = parseLegitCheckMessage(sample);
+    assert.ok(parsed);
+    assert.equal(parsed.fromMethod, from);
+    assert.equal(parsed.toMethod, to);
+    assert.equal(parsed.amount, 67);
+    assert.equal(parsed.currency, 'PLN');
+  }
+
+  // Exact user prompt example (with double space after @nick) & variants
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @nick  wymiana 67.00 PLN BLIK na LTC'), true);
   assert.equal(matchesGeneralLegitCheckFormat('+rep @bub3ns wymiana 100.00 PLN BLIK na LTC'), true);
   assert.equal(matchesGeneralLegitCheckFormat('+rep <@123456789012345678> wymiana 100 BLIK na LTC'), true);
   assert.equal(matchesGeneralLegitCheckFormat('+rep @seba wymiana 100zł BLIK na PAYPAL'), true);
@@ -793,6 +830,11 @@ test('LegitCheckCounter formats channel names with →count, preserves slug matc
   assert.equal(matchesGeneralLegitCheckFormat('+rep @seba wymiana 300 PLN MYPSC na CRYPTO'), true);
   assert.equal(matchesGeneralLegitCheckFormat('+rep @seba wymiana 100 USD BTC na SOL'), true);
   assert.equal(matchesGeneralLegitCheckFormat('+rep @seba wymiana 100 EUR ETH na BLIK'), true);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @seba wymiana 50 PLN LTC na KOD BLIK'), true);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @seba wymiana 50 PLN BLIK na MYPSC'), true);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @seba wymiana $50 PAYPAL na PSC BEZ PARAGONU'), true);
+
+  // Strict rejections
   assert.equal(matchesGeneralLegitCheckFormat('ss'), false);
   assert.equal(matchesGeneralLegitCheckFormat('sdjasdsajd'), false);
   assert.equal(matchesGeneralLegitCheckFormat('+rep @nick bez wzoru'), false);
@@ -800,6 +842,8 @@ test('LegitCheckCounter formats channel names with →count, preserves slug matc
   assert.equal(matchesGeneralLegitCheckFormat('+rep @nick wymiana 100 PLN sadsad na asdasd'), false);
   assert.equal(matchesGeneralLegitCheckFormat('+rep @nick wymiana 100 PLN BLIK na BLIK'), false);
   assert.equal(matchesGeneralLegitCheckFormat('+rep @nick wymiana 0 PLN BLIK na LTC'), false);
+  assert.equal(matchesGeneralLegitCheckFormat('+rep @nick wymiana 67.00 PLN BLIK na LTC polecam'), false);
+  assert.equal(matchesGeneralLegitCheckFormat('`+rep @nick wymiana 67.00 PLN BLIK na LTC`'), false);
 
   assert.equal(stripCounterSuffix('｜✅・legit・check→207643'), '｜✅・legit・check');
   assert.equal(formatLegitCounterChannelName('｜✅・legit・check', 0), '｜✅・legit・check→0');
@@ -807,7 +851,7 @@ test('LegitCheckCounter formats channel names with →count, preserves slug matc
   assert.equal(normalizeDiscordSlug('｜✅・legit・check→207643'), 'legit-check');
   assert.equal(matchesDiscordSlug('｜✅・legit・check→207643', 'legit-check'), true);
 
-  // Valid manual user +rep
+  // Valid manual user +rep (strict pattern)
   assert.equal(
     isCountableLegitCheckMessage({
       author: { bot: false },
@@ -825,12 +869,21 @@ test('LegitCheckCounter formats channel names with →count, preserves slug matc
     }),
     true
   );
-  // Bot sticky panel (not a webhook, empty content) -> ignored
+  // Non-matching +rep message is NOT counted
+  assert.equal(
+    isCountableLegitCheckMessage({
+      author: { bot: false },
+      webhookId: null,
+      content: '+rep @nick super wymiana polecam',
+    }),
+    false
+  );
+  // Bot sticky panel (not a webhook) -> ignored even if content matched
   assert.equal(
     isCountableLegitCheckMessage({
       author: { bot: true },
       webhookId: null,
-      content: '+rep przykład',
+      content: '+rep @nick wymiana 67.00 PLN BLIK na LTC',
     }),
     false
   );
@@ -843,6 +896,63 @@ test('LegitCheckCounter formats channel names with →count, preserves slug matc
     }),
     false
   );
+
+  // Sticky legit-check info panel displays the count when provided
+  const stickyWithCount = buildLegitCheckInfoPayload({}, null, 42);
+  const stickyJson = JSON.stringify(stickyWithCount.components[0].toJSON());
+  assert.ok(stickyJson.includes('Łącznie Legit Checków'));
+  assert.ok(stickyJson.includes('42'));
+
+  // LegitCheckCounter.syncGuild counts ONLY strict 14-method pattern messages & triggers onCountSynced
+  const syncedCounts = [];
+  const fakeDb = {
+    getOrCreateGuildConfig: () => ({
+      legitCheckChannelId: 'ch1',
+      legitCheckStickyMessageId: 'sticky1',
+    }),
+    updateGuildConfig: () => {},
+  };
+  const fakeMessages = new Map([
+    ['m1', { id: 'm1', author: { bot: false }, webhookId: null, content: '+rep @nick  wymiana 67.00 PLN BLIK na LTC' }],
+    ['m2', { id: 'm2', author: { bot: true }, webhookId: 'wh1', content: '+rep <@123456789012345678> wymiana 15.00 PLN KOD BLIK na ETH' }],
+    ['m3', { id: 'm3', author: { bot: false }, webhookId: null, content: '+rep @nick bez wzoru' }],
+    ['m4', { id: 'm4', author: { bot: false }, webhookId: null, content: '+rep @nick wymiana 50 PLN FAKE na BTC' }],
+    ['sticky1', { id: 'sticky1', author: { bot: true }, webhookId: null, content: '' }],
+  ]);
+  fakeMessages.last = () => fakeMessages.get('sticky1');
+
+  const fakeGuild = { id: 'g1' };
+  const fakeChannel = {
+    id: 'ch1',
+    name: '｜✅・legit・check→2',
+    guild: fakeGuild,
+    isTextBased: () => true,
+    messages: { fetch: async () => fakeMessages },
+  };
+  const counter = new LegitCheckCounter({
+    db: fakeDb,
+    logger: { warn: () => {}, info: () => {} },
+    onCountSynced: async (_ch, count) => {
+      syncedCounts.push(count);
+    },
+  });
+  try {
+    const count = await counter.syncGuild(fakeGuild, fakeChannel);
+    assert.equal(count, 2);
+    assert.equal(counter.getCount('g1'), 2);
+    assert.deepEqual(syncedCounts, [2]);
+
+    // recordVouch increments count immediately and returns new count
+    const nextCount = await counter.recordVouch(fakeChannel, { updateSticky: false });
+    assert.equal(nextCount, 3);
+    assert.equal(counter.getCount('g1'), 3);
+
+    // Deleting the sticky message itself does NOT trigger a redundant resync
+    await counter.handleDeletedMessages(fakeChannel, [{ id: 'sticky1', partial: true }]);
+    assert.deepEqual(syncedCounts, [2]);
+  } finally {
+    counter.shutdown();
+  }
 });
 
 test('Review system: trigger reason, DM prompt, 1-5 star modal, published card, and DB deduplication', () => {
@@ -1257,6 +1367,209 @@ test('Legit Check channel strictly rejects +rep patterns unless user has a COMPL
     assert.equal(repeatAttempt.state.deleted, true);
     assert.equal(repeatAttempt.state.reactions.length, 0);
     assert.equal(recordedVouches, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test('Dedicated SupportTicketService is fully isolated from Exchange tickets (DB, roles, UI, claim, notify, close)', async () => {
+  const { TicketDatabase } = require('../src/db/database');
+  const { SupportTicketService } = require('../src/services/supportTicketService');
+  const {
+    isModerator,
+    isSupportStaff,
+    canActAsSupportClaimer,
+    canCloseSupportTicket,
+  } = require('../src/security/permissions');
+  const {
+    buildSupportSummaryComponents,
+    buildSupportCloseReasonModal,
+    buildSupportAddUserModal,
+  } = require('../src/services/ui');
+
+  // Modals use dedicated support:* custom IDs and support-only copy
+  const createModal = buildCategoryModal('support').toJSON();
+  assert.equal(createModal.custom_id, 'support:modal_create');
+  const closeModal = buildSupportCloseReasonModal(9).toJSON();
+  assert.equal(closeModal.custom_id, 'support:modal_close:9');
+  assert.equal(JSON.stringify(closeModal).includes('Wymiana zrealizowana'), false);
+  const addUserModal = buildSupportAddUserModal(9).toJSON();
+  assert.equal(addUserModal.custom_id, 'support:modal_add_user:9');
+
+  // Permissions: Admin + Moderator + Realizator allowed; plain user or limit-only user blocked
+  const cfg = {
+    sellerRoleId: '5001',
+    supportRoleId: '6001',
+    adminRoleId: '9001',
+    supportLogChannelId: 'log_support',
+    logChannelId: 'log_exchange',
+  };
+  const makeMember = (id, roleIds = []) => ({
+    id,
+    guild: { id: 'g1', ownerId: '9999' },
+    permissions: { has: () => false },
+    roles: { cache: new Map(roleIds.map((r) => [r, { id: r, name: r }])) },
+  });
+  const regularUser = makeMember('111', []);
+  const limitOnly = makeMember('112', ['limit50']);
+  const moderator = makeMember('222', ['6001']);
+  const realizator = makeMember('333', ['5001']);
+  const admin = makeMember('444', ['9001']);
+
+  assert.equal(isModerator(moderator, cfg), true);
+  assert.equal(isModerator(realizator, cfg), false);
+  assert.equal(isSupportStaff(regularUser, cfg), false);
+  assert.equal(isSupportStaff(limitOnly, cfg), false);
+  assert.equal(isSupportStaff(moderator, cfg), true);
+  assert.equal(isSupportStaff(realizator, cfg), true);
+  assert.equal(isSupportStaff(admin, cfg), true);
+
+  // Separate DB table, counters, quotas, and stats isolation
+  const db = new TicketDatabase(':memory:');
+  try {
+    db.updateGuildConfig('g1', {
+      sellerRoleId: '5001',
+      supportRoleId: '6001',
+      adminRoleId: '9001',
+      supportLogChannelId: 'log_support',
+      logChannelId: 'log_exchange',
+    });
+
+    const exNum = db.nextTicketNumber('g1');
+    const supNum1 = db.nextSupportTicketNumber('g1');
+    const supNum2 = db.nextSupportTicketNumber('g1');
+    assert.equal(exNum, 1);
+    assert.equal(supNum1, 1);
+    assert.equal(supNum2, 2);
+
+    const supTicket = db.createSupportTicket({
+      guildId: 'g1',
+      ticketNumber: supNum1,
+      channelId: 'ch_sup_1',
+      creatorId: '111',
+      subject: 'Problem z przelewem',
+      details: 'Potrzebuję pomocy administracji.',
+    });
+    assert.equal(supTicket.categoryType, 'support');
+    assert.equal(db.countOpenSupportTicketsByCreator('g1', '111'), 1);
+    // Does NOT consume exchange ticket quota or pollute exchange stats
+    assert.equal(db.countOpenTicketsByCreator('g1', '111'), 0);
+    assert.equal(db.getGuildStats('g1').totalTickets, 0);
+    assert.equal(db.getSupportGuildStats('g1').totalSupport, 1);
+
+    // Summary components use support:manage:<id> and have NO exchange options
+    const summary = buildSupportSummaryComponents(supTicket);
+    const summaryJson = JSON.stringify(summary[0].toJSON());
+    assert.ok(summaryJson.includes('support:manage:'));
+    assert.ok(summaryJson.includes('**Zgłaszający:** <@111>'));
+    assert.ok(summaryJson.includes('`Oczekuje na moderatora`'));
+    assert.equal(summaryJson.includes('Oznacz jako zrealizowane'), false);
+
+    // Channel overwrites include Moderator + Realizator + Admin, NEVER limit roles
+    const mockGuild = {
+      id: 'g1',
+      name: 'Test Server',
+      roles: {
+        everyone: { id: 'g1' },
+        cache: new Map([
+          ['g1', { id: 'g1', name: '@everyone', managed: false }],
+          ['5001', { id: '5001', name: 'Realizator', managed: false }],
+          ['6001', { id: '6001', name: 'Moderator', managed: false }],
+          ['9001', { id: '9001', name: 'Admin', managed: false }],
+          ['2020', { id: '2020', name: 'limit 20', managed: false }],
+        ]),
+      },
+      emojis: { cache: new Map() },
+      channels: { cache: new Map(), fetch: async () => null },
+    };
+
+    const svc = new SupportTicketService({
+      client: { user: { id: 'bot1' }, users: { fetch: async () => null } },
+      db,
+      logger: { warn: () => {}, error: () => {}, info: () => {} },
+      locks: new KeyedLock(),
+    });
+
+    const overwrites = svc.buildSupportChannelOverwrites(mockGuild, '111', cfg);
+    const allowedIds = overwrites.filter((o) => o.allow).map((o) => o.id);
+    assert.equal(allowedIds.includes('6001'), true); // Moderator
+    assert.equal(allowedIds.includes('5001'), true); // Realizator
+    assert.equal(allowedIds.includes('9001'), true); // Admin
+    assert.equal(allowedIds.includes('2020'), false); // Limit role excluded
+
+    // Claim by Moderator works directly, hides channel from other staff roles, blocks other staff from closing
+    const editedOverwrites = new Map();
+    const sentMessages = [];
+    const fakeChannel = {
+      id: 'ch_sup_1',
+      guild: mockGuild,
+      isTextBased: () => true,
+      permissionOverwrites: {
+        edit: async (id, perms) => editedOverwrites.set(id, perms),
+        delete: async () => {},
+      },
+      send: async (payload) => {
+        sentMessages.push(payload);
+        return { id: 'msg_1' };
+      },
+      messages: { fetch: async () => new Map() },
+      delete: async () => {},
+    };
+
+    const claimRes = await svc.handleSupportClaim(
+      { member: moderator, channel: fakeChannel },
+      supTicket,
+      cfg
+    );
+    assert.equal(claimRes.ok, true);
+    const claimed = db.getSupportTicketById('g1', supTicket.id);
+    assert.equal(claimed.status, 'CLAIMED');
+    assert.equal(claimed.claimedBy, '222');
+    assert.equal(editedOverwrites.get('6001').ViewChannel, false);
+    assert.equal(editedOverwrites.get('5001').ViewChannel, false);
+    assert.equal(editedOverwrites.has('9001'), false); // Admin stays visible
+    assert.equal(canActAsSupportClaimer(moderator, claimed, cfg), true);
+    assert.equal(canActAsSupportClaimer(realizator, claimed, cfg), false);
+    assert.equal(canCloseSupportTicket(realizator, claimed, cfg), false);
+    assert.equal(canCloseSupportTicket(moderator, claimed, cfg), true);
+    assert.equal(canCloseSupportTicket(admin, claimed, cfg), true);
+
+    // Notify uses support wording ("moderatora"), never "wymieniającego"
+    const notifyRes = await svc.handleSupportNotify(
+      { user: { id: '111' }, member: regularUser, guild: mockGuild, channel: fakeChannel },
+      claimed,
+      cfg
+    );
+    assert.equal(notifyRes.ok, true);
+    const notifyContent = sentMessages[sentMessages.length - 1].content;
+    assert.ok(notifyContent.includes('oczekuje na odpowiedź moderatora'));
+
+    // Close sends log to dedicated supportLogChannelId (not exchange logChannelId)
+    const loggedSupport = [];
+    mockGuild.channels.cache.set('log_support', {
+      id: 'log_support',
+      isTextBased: () => true,
+      send: async (payload) => loggedSupport.push(payload),
+    });
+
+    const closeRes = await svc.handleSupportClose(
+      {
+        user: { id: '222', tag: 'Mod#0001' },
+        member: moderator,
+        guild: mockGuild,
+        channel: fakeChannel,
+      },
+      claimed,
+      cfg,
+      'Wymiana Zrealizowana' // Even if someone types this, support NEVER triggers exchange review!
+    );
+    assert.equal(closeRes.ok, true);
+    assert.equal(db.getSupportTicketById('g1', supTicket.id).status, 'CLOSED');
+    assert.equal(loggedSupport.length, 1);
+    const logEmbedJson = loggedSupport[0].embeds[0].toJSON();
+    assert.ok(logEmbedJson.title.includes('Ticket Pomocy #1'));
+    assert.equal(logEmbedJson.fields[0].name, 'Zgłaszający');
+    assert.equal(logEmbedJson.fields[2].name, 'Obsługujący');
   } finally {
     db.close();
   }

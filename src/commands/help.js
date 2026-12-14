@@ -48,11 +48,10 @@ const HELP_DOCS = Object.freeze({
         usage: '/setup configure [...]',
         desc: 'Ręczna zmiana dowolnego ustawienia bota (ról, kategorii cenowych, logów, czasu losowania, limitu otwartych ticketów, banera).',
         params: [
-          '`rola_realizatora` *(Rola)* — główna rola realizatora (`Realizator`).',
-          '`rola_admina` *(Rola)* — dodatkowa rola administratora bota.',
+          '`rola_realizatora` / `rola_moderatora` / `rola_admina` *(Rola)* — role Realizatora, Moderatora (Pomoc) i Admina.',
           '`rola_limit_20` / `50` / `100` / `200` / `rola_no_limit` *(Rola)* — ręczne podpięcie ID ról limitowych.',
           '`kategoria_wymiana_0_20` / `20_50` / `50_100` / `100_200` / `200_plus` / `kategoria_pomoc` *(Kategoria)* — kategorie dla ticketów.',
-          '`kanal_logow` / `kanal_legit_check` / `kanal_opinii` / `kanal_powitalni` *(Kanał)* — kanały na logi/transkrypty HTML, Legit Checki (+rep), opinie (1–5 ⭐) oraz powitalnię.',
+          '`kanal_logow` / `kanal_logow_pomocy` / `kanal_legit_check` / `kanal_opinii` / `kanal_powitalni` *(Kanał)* — logi, logi pomocy, Legit Check, opinie i powitalnia.',
           '`czas_losowania` *(Liczba 3–60)* — czas trwania losowania przejęcia w sekundach.',
           '`max_otwartych` *(Liczba 1–5)* — max otwartych ticketów jednocześnie na użytkownika.',
           '`url_banera` *(Tekst)* — własny link `https://` do banera lub `default`.',

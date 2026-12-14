@@ -79,7 +79,10 @@ module.exports = {
       payload = buildCalculatorPanelPayload(guildConfig, interaction.guild);
       label = 'Kalkulator Prowizji';
     } else if (panelType === 'legit_check') {
-      payload = buildLegitCheckInfoPayload(guildConfig, interaction.guild);
+      const legitCount = ctx.legitCounter
+        ? await ctx.legitCounter.countMessagesInChannel(targetChannel).catch(() => 0)
+        : 0;
+      payload = buildLegitCheckInfoPayload(guildConfig, interaction.guild, legitCount);
       label = 'Legit Check';
     } else if (panelType === 'zaufanie') {
       payload = buildTrustGuidePayload(guildConfig, interaction.guild, guildConfig.legitCheckChannelId);
@@ -117,6 +120,7 @@ module.exports = {
         legitCheckChannelId: targetChannel.id,
         legitCheckStickyMessageId: sentMsg.id,
       });
+      ctx.legitCounter?.syncGuild(interaction.guild, targetChannel, { updateSticky: false }).catch(() => {});
     } else if (panelType === 'powitalnia') {
       ctx.db.updateGuildConfig(interaction.guildId, {
         welcomeChannelId: targetChannel.id,

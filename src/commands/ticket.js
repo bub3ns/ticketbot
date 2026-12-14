@@ -7,7 +7,7 @@ const {
   SlashCommandBuilder,
 } = require('discord.js');
 const { COLORS, CATEGORY_MAP } = require('../../config/defaults');
-const { isAdmin, isSeller } = require('../security/permissions');
+const { isAdmin, isSeller, isSupportStaff } = require('../security/permissions');
 const { formatPln, safeAllowedMentions, sanitizeUserText } = require('../security/sanitize');
 const { generateTranscriptAttachment } = require('../services/transcript');
 
@@ -147,8 +147,14 @@ module.exports = {
       return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
     }
 
-    // Podkomendy wymagające bycia na kanale ticketa
-    const ticket = ctx.db.getTicketByChannel(interaction.guildId, interaction.channelId);
+    // Podkomendy wymagające bycia na kanale ticketa (wymiany lub oddzielnego ticketa pomocy)
+    const exchangeTicket = ctx.db.getTicketByChannel(interaction.guildId, interaction.channelId);
+    const supportTicket = exchangeTicket
+      ? null
+      : ctx.db.getSupportTicketByChannel(interaction.guildId, interaction.channelId);
+    const ticket = exchangeTicket || supportTicket;
+    const isSupportChannel = Boolean(supportTicket) || ticket?.categoryType === 'support';
+
     if (!ticket) {
       return interaction.reply({
         content: '❌ Ta komenda może zostać użyta wyłącznie wewnątrz kanału ticketa.',
@@ -156,9 +162,41 @@ module.exports = {
       });
     }
 
+    const canManageThisChannel = isSupportChannel
+      ? isSupportStaff(interaction.member, guildConfig)
+      : isSeller(interaction.member, guildConfig);
+
     if (sub === 'info') {
-      if (!isSeller(interaction.member, guildConfig) && interaction.user.id !== ticket.creatorId) {
+      if (!canManageThisChannel && interaction.user.id !== ticket.creatorId) {
         return interaction.reply({ content: '❌ Brak uprawnień.', flags: MessageFlags.Ephemeral });
+      }
+
+      if (isSupportChannel) {
+        const embed = new EmbedBuilder()
+          .setColor(COLORS.BRAND_PURPLE)
+          .setTitle(`Ticket Pomocy #${ticket.ticketNumber}`)
+          .addFields(
+            { name: 'Status', value: `\`${ticket.status}\``, inline: true },
+            { name: 'System', value: '`Pomoc`', inline: true },
+            { name: 'Zgłaszający', value: `<@${ticket.creatorId}>`, inline: true },
+            {
+              name: 'Obsługujący',
+              value: ticket.claimedBy ? `<@${ticket.claimedBy}>` : '`Oczekuje na moderatora`',
+              inline: true,
+            },
+            {
+              name: 'Temat',
+              value: sanitizeUserText(ticket.subject || 'Brak tematu', 120),
+              inline: true,
+            },
+            {
+              name: 'Utworzono',
+              value: `<t:${Math.floor(ticket.createdAt / 1000)}:R>`,
+              inline: true,
+            }
+          );
+
+        return interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
       }
 
       const category = CATEGORY_MAP.get(ticket.categoryType);
@@ -190,17 +228,25 @@ module.exports = {
     }
 
     if (sub === 'transcript') {
-      if (!isSeller(interaction.member, guildConfig)) {
+      if (!canManageThisChannel) {
         return interaction.reply({
-          content: '❌ Tylko Realizatorzy i Administratorzy mogą eksportować transkrypt.',
+          content: isSupportChannel
+            ? '❌ Tylko Moderatorzy, Realizatorzy i Administratorzy mogą eksportować transkrypt ticketa pomocy.'
+            : '❌ Tylko Realizatorzy i Administratorzy mogą eksportować transkrypt.',
           flags: MessageFlags.Ephemeral,
         });
       }
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const attachment = await generateTranscriptAttachment(interaction.channel, ticket);
-      ctx.db.logAudit(interaction.guildId, ticket.id, interaction.user.id, 'TRANSCRIPT_EXPORTED');
+      ctx.db.logAudit(
+        interaction.guildId,
+        supportTicket ? null : ticket.id,
+        interaction.user.id,
+        supportTicket ? 'SUPPORT_TRANSCRIPT_EXPORTED' : 'TRANSCRIPT_EXPORTED',
+        supportTicket ? { supportTicketId: ticket.id } : null
+      );
       return interaction.editReply({
-        content: `📄 Wygenerowano transkrypt dla ticketa **#${ticket.ticketNumber}**:`,
+        content: `📄 Wygenerowano transkrypt dla ${isSupportChannel ? 'ticketa pomocy' : 'ticketa'} **#${ticket.ticketNumber}**:`,
         files: [attachment],
       });
     }
@@ -214,15 +260,19 @@ module.exports = {
       }
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const reason = interaction.options.getString('powod') || 'Wymuszone zamknięcie przez Administrację';
-      const result = await ctx.ticketService.handleCloseTicket(interaction, ticket, guildConfig, reason);
+      const result = supportTicket
+        ? await ctx.supportTicketService.handleSupportClose(interaction, supportTicket, guildConfig, reason)
+        : await ctx.ticketService.handleCloseTicket(interaction, ticket, guildConfig, reason);
       return interaction.editReply({
         content: result.ok ? '✅ Ticket został zamknięty.' : `❌ ${result.error}`,
       });
     }
 
-    if (!isSeller(interaction.member, guildConfig)) {
+    if (!canManageThisChannel) {
       return interaction.reply({
-        content: '❌ Tylko Realizatorzy i Administratorzy mogą dodawać lub usuwać osoby z ticketa.',
+        content: isSupportChannel
+          ? '❌ Tylko Moderatorzy, Realizatorzy i Administratorzy mogą dodawać lub usuwać osoby z ticketa pomocy.'
+          : '❌ Tylko Realizatorzy i Administratorzy mogą dodawać lub usuwać osoby z ticketa.',
         flags: MessageFlags.Ephemeral,
       });
     }
@@ -243,11 +293,15 @@ module.exports = {
         AttachFiles: true,
         EmbedLinks: true,
       });
-      ctx.db.logAudit(interaction.guildId, ticket.id, interaction.user.id, 'USER_ADDED', {
-        targetId: target.id,
-      });
+      ctx.db.logAudit(
+        interaction.guildId,
+        supportTicket ? null : ticket.id,
+        interaction.user.id,
+        supportTicket ? 'SUPPORT_USER_ADDED' : 'USER_ADDED',
+        supportTicket ? { supportTicketId: ticket.id, targetId: target.id } : { targetId: target.id }
+      );
       return interaction.reply({
-        content: `✅ Dodano <@${target.id}> do tego ticketa.`,
+        content: `✅ Dodano <@${target.id}> do tego ${isSupportChannel ? 'ticketa pomocy' : 'ticketa'}.`,
         allowedMentions: safeAllowedMentions({ users: [target.id] }),
       });
     }
@@ -268,11 +322,15 @@ module.exports = {
       }
 
       await interaction.channel.permissionOverwrites.delete(target.id).catch(() => {});
-      ctx.db.logAudit(interaction.guildId, ticket.id, interaction.user.id, 'USER_REMOVED', {
-        targetId: target.id,
-      });
+      ctx.db.logAudit(
+        interaction.guildId,
+        supportTicket ? null : ticket.id,
+        interaction.user.id,
+        supportTicket ? 'SUPPORT_USER_REMOVED' : 'USER_REMOVED',
+        supportTicket ? { supportTicketId: ticket.id, targetId: target.id } : { targetId: target.id }
+      );
       return interaction.reply({
-        content: `✅ Usunięto <@${target.id}> z tego ticketa.`,
+        content: `✅ Usunięto <@${target.id}> z tego ${isSupportChannel ? 'ticketa pomocy' : 'ticketa'}.`,
         allowedMentions: safeAllowedMentions(),
       });
     }

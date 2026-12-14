@@ -23,6 +23,7 @@ const EMOJI_NAME_ALIASES = Object.freeze({
 
 const DEFAULT_ROLES = Object.freeze([
   { configKey: 'sellerRoleId', name: 'Realizator', matchRe: /^@?(?:realizator|sprzedawc)/i, color: COLORS.BRAND_PURPLE },
+  { configKey: 'supportRoleId', name: 'Moderator', matchRe: /^@?(?:moderator|support|pomoc)/i, color: 0x3498db },
   { configKey: 'nolimitRoleId', name: 'NO LIMIT', matchRe: /\bno\s*limit\b/i, color: 0x2ecc71 },
   { configKey: 'limit200RoleId', name: 'limit 200', matchRe: /\blimit\s*200\b/i, color: 0x99aab5 },
   { configKey: 'limit100RoleId', name: 'limit 100', matchRe: /\blimit\s*100\b/i, color: 0x99aab5 },

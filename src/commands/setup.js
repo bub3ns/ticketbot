@@ -57,6 +57,9 @@ module.exports = {
         .addRoleOption((opt) =>
           opt.setName('rola_admina').setDescription('Dodatkowa rola administratora bota')
         )
+        .addRoleOption((opt) =>
+          opt.setName('rola_moderatora').setDescription('Osobna rola Moderatora obsługująca tickety pomocy')
+        )
         .addRoleOption((opt) => opt.setName('rola_limit_20').setDescription('Rola limit 20'))
         .addRoleOption((opt) => opt.setName('rola_limit_50').setDescription('Rola limit 50'))
         .addRoleOption((opt) => opt.setName('rola_limit_100').setDescription('Rola limit 100'))
@@ -102,6 +105,12 @@ module.exports = {
           opt
             .setName('kanal_logow')
             .setDescription('Kanał na transkrypty HTML i logi transakcji')
+            .addChannelTypes(ChannelType.GuildText)
+        )
+        .addChannelOption((opt) =>
+          opt
+            .setName('kanal_logow_pomocy')
+            .setDescription('Opcjonalny osobny kanał logów i transkryptów dla ticketów pomocy')
             .addChannelTypes(ChannelType.GuildText)
         )
         .addChannelOption((opt) =>
@@ -305,6 +314,7 @@ module.exports = {
     const roleFields = [
       ['rola_realizatora', 'sellerRoleId'],
       ['rola_admina', 'adminRoleId'],
+      ['rola_moderatora', 'supportRoleId'],
       ['rola_limit_20', 'limit20RoleId'],
       ['rola_limit_50', 'limit50RoleId'],
       ['rola_limit_100', 'limit100RoleId'],
@@ -332,6 +342,7 @@ module.exports = {
     const tier5 = interaction.options.getChannel('kategoria_wymiana_200_plus');
     const otherCat = interaction.options.getChannel('kategoria_pomoc');
     const logChannel = interaction.options.getChannel('kanal_logow');
+    const supportLogChannel = interaction.options.getChannel('kanal_logow_pomocy');
     const legitCheckChannel = interaction.options.getChannel('kanal_legit_check');
     const reviewsChannel = interaction.options.getChannel('kanal_opinii');
     const welcomeChannel = interaction.options.getChannel('kanal_powitalni');
@@ -351,6 +362,7 @@ module.exports = {
     if (tier5) patch.buyTier5CategoryId = tier5.id;
     if (otherCat) patch.otherCategoryId = otherCat.id;
     if (logChannel) patch.logChannelId = logChannel.id;
+    if (supportLogChannel) patch.supportLogChannelId = supportLogChannel.id;
     if (legitCheckChannel) patch.legitCheckChannelId = legitCheckChannel.id;
     if (reviewsChannel) patch.reviewsChannelId = reviewsChannel.id;
     if (welcomeChannel) patch.welcomeChannelId = welcomeChannel.id;
@@ -408,7 +420,13 @@ function buildConfigEmbed(cfg, guild) {
     .setTitle('⚙️ Konfiguracja — Ticket Bot')
     .addFields(
       { name: 'Rola Realizatora', value: fmtRole(cfg.sellerRoleId), inline: true },
+      { name: 'Rola Moderatora (Pomoc)', value: fmtRole(cfg.supportRoleId), inline: true },
       { name: 'Kanał Logów', value: fmtChan(cfg.logChannelId), inline: true },
+      {
+        name: 'Kanał Logów Pomocy',
+        value: cfg.supportLogChannelId ? fmtChan(cfg.supportLogChannelId) : '`Jak Kanał Logów`',
+        inline: true,
+      },
       { name: 'Kanał Legit Check', value: fmtChan(cfg.legitCheckChannelId), inline: true },
       { name: 'Kanał Opinii (⭐)', value: fmtChan(cfg.reviewsChannelId), inline: true },
       { name: 'Kanał Powitalni (👋)', value: fmtChan(cfg.welcomeChannelId), inline: true },

@@ -27,6 +27,7 @@ class TicketDatabase {
         guild_id TEXT PRIMARY KEY,
         seller_role_id TEXT,
         admin_role_id TEXT,
+        support_role_id TEXT,
         limit20_role_id TEXT,
         limit50_role_id TEXT,
         limit100_role_id TEXT,
@@ -41,6 +42,7 @@ class TicketDatabase {
         sell_category_id TEXT,
         other_category_id TEXT,
         log_channel_id TEXT,
+        support_log_channel_id TEXT,
         legit_check_channel_id TEXT,
         legit_check_sticky_message_id TEXT,
         reviews_channel_id TEXT,
@@ -53,6 +55,7 @@ class TicketDatabase {
         lock_on_claim INTEGER NOT NULL DEFAULT 0,
         dm_transcripts INTEGER NOT NULL DEFAULT 1,
         ticket_counter INTEGER NOT NULL DEFAULT 0,
+        support_counter INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       );
 
@@ -165,6 +168,33 @@ class TicketDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_reviews_guild_exchanger
         ON ticket_reviews(guild_id, exchanger_id);
+
+      CREATE TABLE IF NOT EXISTS support_tickets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        ticket_number INTEGER NOT NULL,
+        channel_id TEXT NOT NULL UNIQUE,
+        main_message_id TEXT,
+        creator_id TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        details TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'OPEN',
+        claimed_by TEXT,
+        claimed_at INTEGER,
+        closed_by TEXT,
+        closed_at INTEGER,
+        close_reason TEXT,
+        last_notify_at INTEGER DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(guild_id, ticket_number)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_support_tickets_guild_status
+        ON support_tickets(guild_id, status);
+
+      CREATE INDEX IF NOT EXISTS idx_support_tickets_guild_creator_status
+        ON support_tickets(guild_id, creator_id, status);
     `);
 
     this.migrateSchema();
@@ -196,10 +226,15 @@ class TicketDatabase {
       'legit_check_sticky_message_id',
       'reviews_channel_id',
       'welcome_channel_id',
+      'support_role_id',
+      'support_log_channel_id',
     ]) {
       if (!names.has(roleCol)) {
         this.db.exec(`ALTER TABLE guild_configs ADD COLUMN ${roleCol} TEXT`);
       }
+    }
+    if (!names.has('support_counter')) {
+      this.db.exec('ALTER TABLE guild_configs ADD COLUMN support_counter INTEGER NOT NULL DEFAULT 0');
     }
 
     // Jeśli serwer nie ma jeszcze żadnego ticketa, a licznik był na starym domyślnym 1000, zacznij od 0 (pierwszy ticket = 1)
@@ -348,7 +383,7 @@ class TicketDatabase {
           SUM(CASE WHEN vouch_sent = 1 THEN 1 ELSE 0 END) AS vouches_count,
           COALESCE(SUM(CASE WHEN completed_at IS NOT NULL THEN amount_grosze ELSE 0 END), 0) AS completed_volume_grosze
         FROM tickets
-        WHERE guild_id = ?
+        WHERE guild_id = ? AND category_type != 'support'
       `),
       getSellerStats: this.db.prepare(`
         SELECT
@@ -356,7 +391,7 @@ class TicketDatabase {
           SUM(CASE WHEN vouch_sent = 1 THEN 1 ELSE 0 END) AS vouches_count,
           COALESCE(SUM(amount_grosze), 0) AS completed_volume_grosze
         FROM tickets
-        WHERE guild_id = ? AND (completed_by = ? OR (claimed_by = ? AND completed_at IS NOT NULL))
+        WHERE guild_id = ? AND category_type != 'support' AND (completed_by = ? OR (claimed_by = ? AND completed_at IS NOT NULL))
       `),
       getTopSellers: this.db.prepare(`
         SELECT
@@ -364,7 +399,7 @@ class TicketDatabase {
           COUNT(*) AS completed_count,
           COALESCE(SUM(amount_grosze), 0) AS volume_grosze
         FROM tickets
-        WHERE guild_id = ? AND completed_at IS NOT NULL AND COALESCE(completed_by, claimed_by) IS NOT NULL
+        WHERE guild_id = ? AND category_type != 'support' AND completed_at IS NOT NULL AND COALESCE(completed_by, claimed_by) IS NOT NULL
         GROUP BY COALESCE(completed_by, claimed_by)
         ORDER BY completed_count DESC, volume_grosze DESC
         LIMIT 10
@@ -430,6 +465,62 @@ class TicketDatabase {
           speed_rating, flow_rating, execution_rating, comment, message_id, channel_id, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
+      incrementSupportCounter: this.db.prepare(`
+        UPDATE guild_configs
+        SET support_counter = support_counter + 1, updated_at = ?
+        WHERE guild_id = ?
+        RETURNING support_counter
+      `),
+      countOpenSupportByCreator: this.db.prepare(`
+        SELECT COUNT(*) AS cnt
+        FROM support_tickets
+        WHERE guild_id = ? AND creator_id = ? AND status IN ('OPEN', 'CLAIMED')
+      `),
+      insertSupportTicket: this.db.prepare(`
+        INSERT INTO support_tickets (
+          guild_id, ticket_number, channel_id, main_message_id, creator_id,
+          subject, details, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+      `),
+      getSupportTicketByChannel: this.db.prepare(`
+        SELECT * FROM support_tickets WHERE guild_id = ? AND channel_id = ?
+      `),
+      getSupportTicketById: this.db.prepare(`
+        SELECT * FROM support_tickets WHERE guild_id = ? AND id = ?
+      `),
+      updateSupportTicketMessage: this.db.prepare(`
+        UPDATE support_tickets
+        SET main_message_id = ?, updated_at = ?
+        WHERE guild_id = ? AND id = ?
+      `),
+      claimSupportTicket: this.db.prepare(`
+        UPDATE support_tickets
+        SET status = 'CLAIMED', claimed_by = ?, claimed_at = ?, updated_at = ?
+        WHERE guild_id = ? AND id = ? AND status = 'OPEN' AND claimed_by IS NULL
+      `),
+      unclaimSupportTicket: this.db.prepare(`
+        UPDATE support_tickets
+        SET status = 'OPEN', claimed_by = NULL, claimed_at = NULL, updated_at = ?
+        WHERE guild_id = ? AND id = ? AND status = 'CLAIMED'
+      `),
+      closeSupportTicket: this.db.prepare(`
+        UPDATE support_tickets
+        SET status = 'CLOSED', closed_by = ?, closed_at = ?, close_reason = ?, updated_at = ?
+        WHERE guild_id = ? AND id = ? AND status != 'CLOSED'
+      `),
+      updateSupportLastNotify: this.db.prepare(`
+        UPDATE support_tickets
+        SET last_notify_at = ?, updated_at = ?
+        WHERE guild_id = ? AND id = ?
+      `),
+      getSupportGuildStats: this.db.prepare(`
+        SELECT
+          COUNT(*) AS total_support,
+          SUM(CASE WHEN status IN ('OPEN', 'CLAIMED') THEN 1 ELSE 0 END) AS active_support,
+          SUM(CASE WHEN status = 'CLOSED' THEN 1 ELSE 0 END) AS closed_support
+        FROM support_tickets
+        WHERE guild_id = ?
+      `),
     };
   }
 
@@ -455,6 +546,7 @@ class TicketDatabase {
       guildId: row.guild_id,
       sellerRoleId: row.seller_role_id,
       adminRoleId: row.admin_role_id,
+      supportRoleId: row.support_role_id || null,
       limit20RoleId: row.limit20_role_id || null,
       limit50RoleId: row.limit50_role_id || null,
       limit100RoleId: row.limit100_role_id || null,
@@ -469,6 +561,7 @@ class TicketDatabase {
       sellCategoryId: row.sell_category_id,
       otherCategoryId: row.other_category_id,
       logChannelId: row.log_channel_id,
+      supportLogChannelId: row.support_log_channel_id || null,
       legitCheckChannelId: row.legit_check_channel_id || null,
       legitCheckStickyMessageId: row.legit_check_sticky_message_id || null,
       reviewsChannelId: row.reviews_channel_id || null,
@@ -481,6 +574,31 @@ class TicketDatabase {
       lockOnClaim: Boolean(row.lock_on_claim),
       dmTranscripts: row.dm_transcripts === undefined ? true : Boolean(row.dm_transcripts),
       ticketCounter: row.ticket_counter,
+      supportCounter: row.support_counter || 0,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  mapSupportTicketRow(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      guildId: row.guild_id,
+      ticketNumber: row.ticket_number,
+      channelId: row.channel_id,
+      mainMessageId: row.main_message_id,
+      creatorId: row.creator_id,
+      categoryType: 'support',
+      subject: row.subject,
+      details: row.details,
+      status: row.status,
+      claimedBy: row.claimed_by,
+      claimedAt: row.claimed_at,
+      closedBy: row.closed_by,
+      closedAt: row.closed_at,
+      closeReason: row.close_reason,
+      lastNotifyAt: row.last_notify_at || 0,
+      createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
   }
@@ -528,6 +646,7 @@ class TicketDatabase {
     const allowedColumns = Object.freeze({
       sellerRoleId: 'seller_role_id',
       adminRoleId: 'admin_role_id',
+      supportRoleId: 'support_role_id',
       limit20RoleId: 'limit20_role_id',
       limit50RoleId: 'limit50_role_id',
       limit100RoleId: 'limit100_role_id',
@@ -542,6 +661,7 @@ class TicketDatabase {
       sellCategoryId: 'sell_category_id',
       otherCategoryId: 'other_category_id',
       logChannelId: 'log_channel_id',
+      supportLogChannelId: 'support_log_channel_id',
       legitCheckChannelId: 'legit_check_channel_id',
       legitCheckStickyMessageId: 'legit_check_sticky_message_id',
       reviewsChannelId: 'reviews_channel_id',
@@ -870,6 +990,78 @@ class TicketDatabase {
       }
       throw err;
     }
+  }
+
+  nextSupportTicketNumber(guildId) {
+    return this.runInTransaction(() => {
+      const now = Date.now();
+      this.stmts.ensureGuildConfig.run(guildId, now);
+      const row = this.stmts.incrementSupportCounter.get(now, guildId);
+      return row.support_counter;
+    });
+  }
+
+  countOpenSupportTicketsByCreator(guildId, creatorId) {
+    const row = this.stmts.countOpenSupportByCreator.get(guildId, creatorId);
+    return Number(row?.cnt || 0);
+  }
+
+  createSupportTicket(data) {
+    const now = Date.now();
+    const result = this.stmts.insertSupportTicket.run(
+      data.guildId,
+      data.ticketNumber,
+      data.channelId,
+      data.mainMessageId || null,
+      data.creatorId,
+      data.subject,
+      data.details,
+      now,
+      now
+    );
+    return this.getSupportTicketById(data.guildId, Number(result.lastInsertRowid));
+  }
+
+  getSupportTicketByChannel(guildId, channelId) {
+    return this.mapSupportTicketRow(this.stmts.getSupportTicketByChannel.get(guildId, channelId));
+  }
+
+  getSupportTicketById(guildId, ticketId) {
+    return this.mapSupportTicketRow(this.stmts.getSupportTicketById.get(guildId, ticketId));
+  }
+
+  updateSupportTicketMessage(guildId, ticketId, mainMessageId) {
+    this.stmts.updateSupportTicketMessage.run(mainMessageId, Date.now(), guildId, ticketId);
+  }
+
+  claimSupportTicket(guildId, ticketId, staffId) {
+    const now = Date.now();
+    const res = this.stmts.claimSupportTicket.run(staffId, now, now, guildId, ticketId);
+    return res.changes > 0;
+  }
+
+  unclaimSupportTicket(guildId, ticketId) {
+    const res = this.stmts.unclaimSupportTicket.run(Date.now(), guildId, ticketId);
+    return res.changes > 0;
+  }
+
+  closeSupportTicket(guildId, ticketId, actorId, reason = null) {
+    const now = Date.now();
+    const res = this.stmts.closeSupportTicket.run(actorId, now, reason, now, guildId, ticketId);
+    return res.changes > 0;
+  }
+
+  updateSupportLastNotify(guildId, ticketId, timestamp = Date.now()) {
+    this.stmts.updateSupportLastNotify.run(timestamp, timestamp, guildId, ticketId);
+  }
+
+  getSupportGuildStats(guildId) {
+    const row = this.stmts.getSupportGuildStats.get(guildId);
+    return {
+      totalSupport: Number(row?.total_support || 0),
+      activeSupport: Number(row?.active_support || 0),
+      closedSupport: Number(row?.closed_support || 0),
+    };
   }
 
   close() {

@@ -1,34 +1,67 @@
 'use strict';
 
 const { ChannelType, PermissionFlagsBits } = require('discord.js');
-const { FROM_METHODS, TO_METHODS } = require('../../config/defaults');
+const { EXCHANGE_METHODS } = require('../../config/defaults');
 const { findExistingChannelBySlug } = require('./serverSetup');
 
-// Wzorzec zliczanego Legit Checka: "+rep @NICK ..." (obsługuje wpisy ręczne, modalowe i webhookowe)
-const LEGIT_CHECK_MESSAGE_RE = /^\+rep\s+\S+/i;
+// Wszystkie 14 obsługiwanych metod płatności/kryptowalut (dozwolone zarówno jako Z CZEGO, jak i NA CO)
+const VALID_METHOD_LABELS = new Set(EXCHANGE_METHODS.map((m) => m.label.toUpperCase()));
 
-const VALID_FROM_LABELS = new Set(FROM_METHODS.map((m) => m.label.toUpperCase()));
-const VALID_TO_LABELS = new Set(TO_METHODS.map((m) => m.label.toUpperCase()));
-
-// Ścisły wzór Legit Checka: "+rep @realizator wymiana [KWOTA] [opcjonalnie WALUTA] [Z CZEGO] na [NA CO]"
-// Dopasowuje wyłącznie rzeczywiste metody płatności z config/defaults.js (BLIK, KOD BLIK, PSC, PAYPAL, SKRILL, REVOLUT, ZEN, CRYPTO, LTC, BTC, SOL, ETH itd.)
+// Ścisły wzór Legit Checka:
+// "+rep @nick wymiana [KWOTA] [opcjonalnie WALUTA] [Z CZEGO] na [NA CO]"
+// Np.: "+rep @nick wymiana 67.00 PLN BLIK na LTC"
+// Dopasowuje wyłącznie rzeczywiste 14 metod z config/defaults.js:
+// BLIK, KOD BLIK, PSC, PSC BEZ PARAGONU, MYPSC, PAYPAL, SKRILL, REVOLUT, ZEN, CRYPTO, LTC, BTC, SOL, ETH
 const STRICT_LEGIT_CHECK_FORMAT_RE =
-  /^\+rep\s+(?:<@!?\d{17,20}>|@[^\s].{0,48}?)\s+wymiana\s+(\d+(?:[.,]\d{1,2})?)(?:\s*(?:PLN|USD|EUR|ZL|ZŁ|\$|€))?\s+([^\s].{0,40}?)\s+(?:na|->|→)\s+([^\s].{0,40})$/i;
+  /^\+rep\s+(<@!?\d{17,20}>|@[^\s`].{0,48}?)\s+wymiana\s+(?:(\$|€)\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)(?:\s*(PLN|USD|EUR|ZL|ZŁ|\$|€))?)\s+([^\s].{0,40}?)\s+(?:na|->|→)\s+([^\s].{0,40})$/i;
+
+function normalizeCurrencyCode(rawCurrency) {
+  const c = String(rawCurrency || '').trim().toUpperCase();
+  if (!c || c === 'PLN' || c === 'ZL' || c === 'ZŁ') return 'PLN';
+  if (c === 'USD' || c === '$') return 'USD';
+  if (c === 'EUR' || c === '€') return 'EUR';
+  return c;
+}
+
+/**
+ * Parsuje i weryfikuje wiadomość Legit Check wg ścisłego wzoru:
+ * `+rep @nick wymiana 67.00 PLN BLIK na LTC`
+ * Zwraca sparsowane dane albo null, jeśli wiadomość nie pasuje do wzoru lub używa nieznanej metody.
+ */
+function parseLegitCheckMessage(content) {
+  const raw = String(content || '').trim();
+  if (raw.length === 0 || raw.length > 220 || raw.includes('`')) return null;
+
+  const normalized = raw.replace(/\s+/g, ' ');
+  const match = STRICT_LEGIT_CHECK_FORMAT_RE.exec(normalized);
+  if (!match) return null;
+
+  const target = match[1].trim();
+  const rawAmount = match[3] || match[4];
+  const rawCurrency = match[2] || match[5] || 'PLN';
+
+  const amount = Number.parseFloat(String(rawAmount).replace(',', '.'));
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+
+  const fromMethod = match[6].trim().toUpperCase();
+  const toMethod = match[7].trim().toUpperCase();
+  if (fromMethod === toMethod) return null;
+
+  if (!VALID_METHOD_LABELS.has(fromMethod) || !VALID_METHOD_LABELS.has(toMethod)) {
+    return null;
+  }
+
+  return {
+    target,
+    amount,
+    currency: normalizeCurrencyCode(rawCurrency),
+    fromMethod,
+    toMethod,
+  };
+}
 
 function matchesGeneralLegitCheckFormat(content) {
-  const normalized = String(content || '').trim().replace(/\s+/g, ' ');
-  if (normalized.length === 0 || normalized.length > 220) return false;
-  const match = STRICT_LEGIT_CHECK_FORMAT_RE.exec(normalized);
-  if (!match) return false;
-
-  const amount = Number.parseFloat(match[1].replace(',', '.'));
-  if (!Number.isFinite(amount) || amount <= 0) return false;
-
-  const fromLabel = match[2].trim().toUpperCase();
-  const toLabel = match[3].trim().toUpperCase();
-  if (fromLabel === toLabel) return false;
-
-  return VALID_FROM_LABELS.has(fromLabel) && VALID_TO_LABELS.has(toLabel);
+  return parseLegitCheckMessage(content) !== null;
 }
 
 // Limit Discord API: maks. 2 zmiany nazwy kanału na 10 minut (dodajemy 5s buforu bezpieczeństwa)
@@ -57,26 +90,34 @@ function formatLegitCounterChannelName(currentChannelName, count) {
 
 /**
  * Sprawdza, czy dana wiadomość na kanale #legit-check powinna zostać zliczona jako Legit Check.
- * - Zlicza wiadomości użytkowników oraz webhooków zaczynające się od "+rep <nick/wzmianka>..."
+ * - Zlicza wyłącznie wiadomości użytkowników oraz webhooków pasujące do ścisłego wzoru:
+ *   `+rep @nick wymiana [KWOTA] [WALUTA] [Z CZEGO] na [NA CO]` (z jedną z 14 obsługiwanych metod).
  * - Ignoruje zwykłe wiadomości bota (np. przypięty panel ze wzorem).
  */
 function isCountableLegitCheckMessage(message) {
   if (!message) return false;
   if (message.author?.bot && !message.webhookId) return false;
   const content = String(message.content || '').trim();
-  return LEGIT_CHECK_MESSAGE_RE.test(content);
+  return matchesGeneralLegitCheckFormat(content);
 }
 
 /**
- * Automatyczny licznik Legit Checków w nazwie kanału #legit-check (np. "｜✅・legit・check→15").
+ * Automatyczny licznik Legit Checków w nazwie kanału #legit-check (np. "｜✅・legit・check→15")
+ * oraz w przypiętym panelu na dole kanału.
  * Bezpiecznie przestrzega limitu Discord API (2 zmiany nazwy kanału na 10 minut) i kolejkuje zaległe aktualizacje.
  */
 class LegitCheckCounter {
-  constructor({ db, logger }) {
+  constructor({ db, logger, onCountSynced = null }) {
     this.db = db;
     this.logger = logger;
+    this.onCountSynced = onCountSynced;
     // Map<guildId, { count: number|null, renameTimestamps: number[], timer: Timeout|null, channelId: string|null, syncing: boolean }>
     this.state = new Map();
+  }
+
+  getCount(guildId) {
+    const st = this.state.get(guildId);
+    return typeof st?.count === 'number' ? st.count : null;
   }
 
   getGuildState(guildId) {
@@ -122,9 +163,10 @@ class LegitCheckCounter {
   }
 
   /**
-   * Skanuje historię kanału #legit-check, zlicza wszystkie wiadomości "+rep ..." i aktualizuje nazwę kanału.
+   * Skanuje historię kanału #legit-check, zlicza wszystkie poprawne wiadomości wg wzoru "+rep ..."
+   * i aktualizuje nazwę kanału oraz przypięty panel.
    */
-  async syncGuild(guild, explicitChannel = null) {
+  async syncGuild(guild, explicitChannel = null, { updateSticky = true } = {}) {
     if (!guild) return null;
     const channel = explicitChannel || (await this.resolveLegitChannel(guild));
     if (!channel) return null;
@@ -142,6 +184,11 @@ class LegitCheckCounter {
       const count = await this.countMessagesInChannel(channel);
       st.count = count;
       this.scheduleRename(channel, count);
+      if (updateSticky && typeof this.onCountSynced === 'function') {
+        await this.onCountSynced(channel, count).catch((err) => {
+          this.logger?.warn('Błąd aktualizacji licznika w panelu #legit-check:', err?.message || err);
+        });
+      }
       return count;
     } catch (err) {
       this.logger?.warn(`Nie udało się zsynchronizować licznika Legit Check na serwerze ${guild.id}:`, err?.message || err);
@@ -150,7 +197,7 @@ class LegitCheckCounter {
       st.syncing = false;
       if (st.resyncPending) {
         st.resyncPending = false;
-        this.syncGuild(guild, channel).catch(() => {});
+        this.syncGuild(guild, channel, { updateSticky: true }).catch(() => {});
       }
     }
   }
@@ -181,38 +228,45 @@ class LegitCheckCounter {
 
   /**
    * Wywoływane po dodaniu nowego zweryfikowanego Legit Checka.
+   * Zwraca zaktualizowaną liczbę Legit Checków.
    */
-  async recordVouch(channel) {
-    if (!channel || !channel.guild) return;
+  async recordVouch(channel, { updateSticky = false } = {}) {
+    if (!channel || !channel.guild) return null;
     const st = this.getGuildState(channel.guild.id);
     st.channelId = channel.id;
 
     if (typeof st.count === 'number') {
       st.count += 1;
       this.scheduleRename(channel, st.count);
-    } else {
-      await this.syncGuild(channel.guild, channel);
+      if (updateSticky && typeof this.onCountSynced === 'function') {
+        await this.onCountSynced(channel, st.count).catch(() => {});
+      }
+      return st.count;
     }
+
+    return this.syncGuild(channel.guild, channel, { updateSticky });
   }
 
   /**
-   * Wywoływane przy usunięciu wiadomości na #legit-check (przelicza lub zmniejsza licznik).
+   * Wywoływane przy usunięciu wiadomości na #legit-check (przelicza licznik i aktualizuje panel).
    */
   async handleDeletedMessages(channel, deletedMessages = []) {
     if (!channel || !channel.guild) return;
     const cfg = this.db.getOrCreateGuildConfig(channel.guild.id);
     if (!cfg.legitCheckChannelId || cfg.legitCheckChannelId !== channel.id) return;
 
+    const relevant = deletedMessages.filter((m) => !m || m.id !== cfg.legitCheckStickyMessageId);
+    if (relevant.length === 0) return;
+
     const st = this.getGuildState(channel.guild.id);
-    // Jeśli wszystkie usunięte wiadomości były w cache i znamy treść, możemy bezpiecznie przeliczyć od zera
-    const hasPotentialVouch = deletedMessages.some(
+    const hasPotentialVouch = relevant.some(
       (m) => !m || m.partial || isCountableLegitCheckMessage(m)
     );
     if (!hasPotentialVouch && typeof st.count === 'number') {
       return;
     }
 
-    await this.syncGuild(channel.guild, channel);
+    await this.syncGuild(channel.guild, channel, { updateSticky: true });
   }
 
   /**
@@ -303,8 +357,9 @@ class LegitCheckCounter {
 }
 
 module.exports = {
-  LEGIT_CHECK_MESSAGE_RE,
+  VALID_METHOD_LABELS,
   STRICT_LEGIT_CHECK_FORMAT_RE,
+  parseLegitCheckMessage,
   matchesGeneralLegitCheckFormat,
   stripCounterSuffix,
   formatLegitCounterChannelName,

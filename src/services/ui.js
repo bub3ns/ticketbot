@@ -397,6 +397,13 @@ function buildCategoryModal(categoryId, guild = null) {
       .addLabelComponents(...buildExchangeModalLabels({ guild }));
   }
 
+  return buildSupportCreateModal();
+}
+
+/**
+ * Dedykowany modal tworzenia ticketa pomocy ("Chciałbym otrzymać pomoc.").
+ */
+function buildSupportCreateModal() {
   const subjectInput = new TextInputBuilder()
     .setCustomId('subject')
     .setPlaceholder('Krótki temat sprawy')
@@ -414,8 +421,8 @@ function buildCategoryModal(categoryId, guild = null) {
     .setMaxLength(1000);
 
   return new ModalBuilder()
-    .setCustomId(`ticket:modal_create:${category.id}`)
-    .setTitle(category.modalTitle)
+    .setCustomId('support:modal_create')
+    .setTitle('Potrzebne informacje — Pomoc')
     .addLabelComponents(
       new LabelBuilder().setLabel('TEMAT:').setTextInputComponent(subjectInput),
       new LabelBuilder().setLabel('OPIS SPRAWY:').setTextInputComponent(detailsInput)
@@ -478,6 +485,44 @@ function buildCloseReasonModal(ticketId) {
     .setTitle('Zamknij ticketa')
     .addLabelComponents(
       new LabelBuilder().setLabel('Powód zamknięcia (opcjonalnie)').setTextInputComponent(reasonInput)
+    );
+}
+
+/**
+ * Dedykowany modal zamknięcia ticketa pomocy (bez opcji wymian).
+ */
+function buildSupportCloseReasonModal(ticketId) {
+  const reasonInput = new TextInputBuilder()
+    .setCustomId('reason')
+    .setPlaceholder('Np. Sprawa rozwiązana / Brak odpowiedzi / Zakończono')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false)
+    .setMaxLength(200);
+
+  return new ModalBuilder()
+    .setCustomId(`support:modal_close:${ticketId}`)
+    .setTitle('Zamknij ticket pomocy')
+    .addLabelComponents(
+      new LabelBuilder().setLabel('Powód zamknięcia (opcjonalnie)').setTextInputComponent(reasonInput)
+    );
+}
+
+/**
+ * Dedykowany modal dodawania osoby do ticketa pomocy.
+ */
+function buildSupportAddUserModal(ticketId) {
+  const userSelect = new UserSelectMenuBuilder()
+    .setCustomId('target_user')
+    .setPlaceholder('Wyszukaj i wybierz osobę z serwera...')
+    .setRequired(true)
+    .setMinValues(1)
+    .setMaxValues(1);
+
+  return new ModalBuilder()
+    .setCustomId(`support:modal_add_user:${ticketId}`)
+    .setTitle('Dodaj osobę do ticketa pomocy')
+    .addLabelComponents(
+      new LabelBuilder().setLabel('Wybierz użytkownika').setUserSelectMenuComponent(userSelect)
     );
 }
 
@@ -647,6 +692,97 @@ function buildTicketSummaryComponents(ticket, { mentionLine = null, guild = null
 }
 
 /**
+ * Dedykowana karta podsumowująca ticket pomocy (Components V2, całkowicie oddzielona od wymian).
+ */
+function buildSupportSummaryComponents(ticket, { mentionLine = null, guild = null } = {}) {
+  const em = createEmojiResolver(guild);
+  const arrow = em.uiText('arrow');
+  const isClosed = ticket.status === 'CLOSED';
+
+  let statusText = '`Oczekuje na moderatora`';
+  if (isClosed) {
+    statusText = '`ZAMKNIĘTY`';
+  } else if (ticket.claimedBy) {
+    statusText = `Przejęty przez <@${ticket.claimedBy}> ${em.uiText('success')}`;
+  }
+
+  const detailLines = [
+    `> ${em.uiText('user')} **Zgłaszający:** <@${ticket.creatorId}>`,
+    `> ${em.uiText('info')} **Temat:** \`${sanitizeInlineCode(ticket.subject || 'Brak tematu')}\``,
+    `> ${arrow} **Szczegóły:** ${sanitizeUserText(ticket.details || 'Brak opisu.', 1000)}`,
+    `> ${em.uiText('shield')} **Status:** ${statusText}`,
+  ];
+
+  const options = [
+    new StringSelectMenuOptionBuilder().setLabel('Przejmij ticketa').setValue('claim').setEmoji(em.uiComp('timer')),
+    new StringSelectMenuOptionBuilder().setLabel('Dodaj osobę').setValue('add_user').setEmoji(em.uiComp('user')),
+    new StringSelectMenuOptionBuilder().setLabel('Powiadom Moderatora').setValue('notify').setEmoji(em.uiComp('bell')),
+    new StringSelectMenuOptionBuilder().setLabel('Odprzejmij ticketa').setValue('unclaim').setEmoji(em.uiComp('hammer')),
+    new StringSelectMenuOptionBuilder().setLabel('Zamknij ticketa').setValue('close').setEmoji(em.uiComp('shield')),
+  ];
+
+  const manageMenu = new StringSelectMenuBuilder()
+    .setCustomId(`support:manage:${ticket.id}`)
+    .setPlaceholder('Zarządzaj ticketem...')
+    .setDisabled(isClosed)
+    .addOptions(options);
+
+  const container = new ContainerBuilder()
+    .setAccentColor(COLORS.BRAND_PURPLE)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`### ${em.uiText('shield')} Pomoc #${ticket.ticketNumber}`)
+    )
+    .addSeparatorComponents(smallDivider())
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(detailLines.join('\n')))
+    .addSeparatorComponents(smallDivider())
+    .addActionRowComponents(new ActionRowBuilder().addComponents(manageMenu))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+    );
+
+  const components = [];
+  if (mentionLine) {
+    components.push(new TextDisplayBuilder().setContent(mentionLine));
+  }
+  components.push(container);
+
+  return components;
+}
+
+/**
+ * Dedykowana karta Components V2 wysyłana po przejęciu ticketa pomocy przez moderatora / obsługę.
+ */
+function buildSupportClaimedPayload({ ticket, claimerId, guild = null }) {
+  const em = createEmojiResolver(guild);
+
+  const container = new ContainerBuilder()
+    .setAccentColor(COLORS.BRAND_PURPLE)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        [
+          `> ${em.uiText('success')} **Ticket pomocy został przejęty przez:** <@${claimerId}>`,
+          `> ${em.uiText('info')} **Moderator wkrótce pomoże Ci w rozwiązaniu sprawy.**`,
+        ].join('\n')
+      )
+    )
+    .addSeparatorComponents(smallDivider())
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+    );
+
+  const components = [];
+  if (ticket?.creatorId) {
+    components.push(new TextDisplayBuilder().setContent(`<@${ticket.creatorId}> <@${claimerId}>`));
+  }
+  components.push(container);
+
+  return {
+    components,
+    flags: MessageFlags.IsComponentsV2,
+  };
+}
+
+/**
  * Karta Components V2 wysyłana na kanale ticketa po przejęciu go przez moderatora / wymieniającego.
  */
 function buildTicketClaimedPayload({ ticket, winnerId, guild = null }) {
@@ -763,21 +899,35 @@ function formatLegitCheckText(ticket, realizatorId) {
 }
 
 /**
- * Informacyjny panel kanału #legit-check (kompaktowy wzór + przykład bez banera i bez przycisku).
+ * Informacyjny panel kanału #legit-check (kompaktowy wzór + przykład + automatyczny licznik bez banera i bez przycisku).
  */
-function buildLegitCheckInfoPayload(guildConfig, guild = null) {
+function buildLegitCheckInfoPayload(guildConfig, guild = null, legitCount = null) {
   const em = createEmojiResolver(guild);
+  const safeCount =
+    typeof legitCount === 'number' && Number.isFinite(legitCount)
+      ? Math.max(0, Math.floor(legitCount))
+      : null;
+
+  const textBlocks = [
+    new TextDisplayBuilder().setContent(
+      `> ${em.uiText('info')} **Wzór:**\n\`+rep @realizator wymiana [KWOTA] [WALUTA] [Z CZEGO] na [NA CO]\``
+    ),
+    new TextDisplayBuilder().setContent(
+      `> ${em.uiText('success')} **Przykład:**\n+rep @bub3ns wymiana 100.00 PLN BLIK na LTC`
+    ),
+  ];
+
+  if (safeCount !== null) {
+    textBlocks.push(
+      new TextDisplayBuilder().setContent(
+        `> ${em.uiText('shield')} **Łącznie Legit Checków:** **\`${safeCount}\`**`
+      )
+    );
+  }
 
   const container = new ContainerBuilder()
     .setAccentColor(COLORS.BRAND_PURPLE)
-    .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(
-        `> ${em.uiText('info')} **Wzór:**\n\`+rep @realizator wymiana [KWOTA] [Z CZEGO] na [NA CO]\``
-      ),
-      new TextDisplayBuilder().setContent(
-        `> ${em.uiText('success')} **Przykład:**\n+rep @bub3ns wymiana 100.00 PLN BLIK na LTC`
-      )
-    )
+    .addTextDisplayComponents(...textBlocks)
     .addSeparatorComponents(smallDivider())
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
@@ -1222,6 +1372,11 @@ module.exports = {
   buildPublishedReviewPayload,
   buildWelcomeCardPayload,
   buildCategoryModal,
+  buildSupportCreateModal,
+  buildSupportSummaryComponents,
+  buildSupportClaimedPayload,
+  buildSupportCloseReasonModal,
+  buildSupportAddUserModal,
   buildCalculatorModal,
   buildEditTicketModal,
   buildCloseReasonModal,

@@ -48,6 +48,7 @@ const {
   matchesLegitCheckPattern,
 } = require('./ui');
 const { generateTranscriptAttachment } = require('./transcript');
+const { matchesGeneralLegitCheckFormat } = require('./legitCounter');
 const { findExistingChannelBySlug } = require('./serverSetup');
 
 class TicketService {
@@ -59,6 +60,7 @@ class TicketService {
     this.raffleManager = raffleManager;
     this.legitCounter = legitCounter;
     this.reviewsCounter = reviewsCounter;
+    this.stickyRefreshPending = new Map();
   }
 
   /**
@@ -944,9 +946,9 @@ class TicketService {
 
       const jumpUrl = `https://discord.com/channels/${guild.id}/${legitChannel.id}/${sentMsg.id}`;
 
-      // Odśwież przypiętą wiadomość informacyjną na samym dole #legit-check
-      await this.refreshLegitCheckStickyMessage(legitChannel, guildConfig);
-      await this.legitCounter?.recordVouch(legitChannel);
+      // Zlicz nowy Legit Check i odśwież przypięty panel na dole #legit-check z aktualnym licznikiem
+      const updatedCount = await this.legitCounter?.recordVouch(legitChannel, { updateSticky: false });
+      await this.refreshLegitCheckStickyMessage(legitChannel, guildConfig, updatedCount);
 
       // Automatycznie zamknij kanał ticketa po wystawieniu Legit Checka (nawet dla klienta bez rangi Realizator)
       await this.autoCloseTicketAfterVouch(
@@ -1171,9 +1173,9 @@ class TicketService {
         message.react('✅').catch(() => { });
       });
 
-      // Odśwież panel ze wzorem na sam dół kanału #legit-check (zawsze najnowsza wiadomość)
-      await this.refreshLegitCheckStickyMessage(message.channel, guildConfig);
-      await this.legitCounter?.recordVouch(message.channel);
+      // Zlicz nowy Legit Check i odśwież panel ze wzorem na sam dół kanału #legit-check (zawsze najnowsza wiadomość)
+      const updatedCount = await this.legitCounter?.recordVouch(message.channel, { updateSticky: false });
+      await this.refreshLegitCheckStickyMessage(message.channel, guildConfig, updatedCount);
 
       // Automatycznie zamknij kanał ticketa klienta
       const updated = this.db.getTicketById(guild.id, matchedTicket.id);
@@ -1190,14 +1192,50 @@ class TicketService {
   }
 
   /**
-   * Usuwa poprzednią wiadomość informacyjną (wzór + baner) na #legit-check i wysyła ją ponownie na sam dół,
-   * aby zawsze była najnowszą wiadomością na kanale. Chronione mutexem przed duplikatami.
+   * Obsługuje edycję wiadomości na kanale #legit-check (Events.MessageUpdate):
+   * - Jeśli użytkownik edytuje swój Legit Check na treść niezgodną ze wzorem, wiadomość jest usuwana, a licznik przeliczany.
    */
-  async refreshLegitCheckStickyMessage(legitChannel, guildConfig) {
+  async handleLegitCheckMessageUpdate(oldMessage, newMessage) {
+    if (!newMessage?.guildId) return;
+    const guild = newMessage.guild || this.client.guilds.cache.get(newMessage.guildId);
+    if (!guild) return;
+
+    const guildConfig = this.db.getOrCreateGuildConfig(guild.id);
+    if (!guildConfig.legitCheckChannelId || newMessage.channelId !== guildConfig.legitCheckChannelId) {
+      return;
+    }
+
+    let msg = newMessage;
+    if (msg.partial) {
+      msg = await msg.fetch().catch(() => null);
+      if (!msg) return;
+    }
+
+    if (msg.author?.bot && !msg.webhookId) return;
+
+    const trimmedContent = String(msg.content || '').trim();
+    if (!matchesGeneralLegitCheckFormat(trimmedContent)) {
+      await msg.delete().catch(() => { });
+      await this.legitCounter?.syncGuild(guild, msg.channel, { updateSticky: true });
+      return;
+    }
+
+    const wasValid =
+      oldMessage && !oldMessage.partial && matchesGeneralLegitCheckFormat(oldMessage.content);
+    if (!wasValid) {
+      await this.legitCounter?.syncGuild(guild, msg.channel, { updateSticky: true });
+    }
+  }
+
+  /**
+   * Usuwa poprzednią wiadomość informacyjną (wzór + licznik) na #legit-check i wysyła ją ponownie na sam dół,
+   * aby zawsze była najnowszą wiadomością na kanale. Chronione mutexem z kolejką ostatniego odświeżenia.
+   */
+  async refreshLegitCheckStickyMessage(legitChannel, guildConfig, countOverride = null) {
     if (!legitChannel || !legitChannel.isTextBased()) return;
     const guild = legitChannel.guild;
 
-    await this.locks.runExclusive(`sticky_legit:${guild.id}`, async () => {
+    const lockRes = await this.locks.runExclusive(`sticky_legit:${guild.id}`, async () => {
       const freshCfg = this.db.getOrCreateGuildConfig(guild.id);
       const deletedIds = new Set();
 
@@ -1225,7 +1263,12 @@ class TicketService {
         }
       }
 
-      const payload = buildLegitCheckInfoPayload(freshCfg, guild);
+      const resolvedCount =
+        typeof countOverride === 'number'
+          ? countOverride
+          : this.legitCounter?.getCount?.(guild.id) ?? null;
+
+      const payload = buildLegitCheckInfoPayload(freshCfg, guild, resolvedCount);
       const sent = await legitChannel
         .send({
           ...payload,
@@ -1240,6 +1283,96 @@ class TicketService {
         this.db.updateGuildConfig(guild.id, { legitCheckStickyMessageId: sent.id });
       }
     });
+
+    if (!lockRes.acquired) {
+      this.stickyRefreshPending.set(guild.id, {
+        mode: 'repost',
+        channel: legitChannel,
+        guildConfig,
+        count: countOverride,
+      });
+      return;
+    }
+
+    await this.drainPendingStickyUpdate(guild.id);
+  }
+
+  /**
+   * Aktualizuje licznik w istniejącej wiadomości sticky na #legit-check w miejscu (bez podbijania kanału).
+   */
+  async updateLegitCheckStickyCount(legitChannel, count) {
+    if (!legitChannel || !legitChannel.isTextBased() || typeof count !== 'number') return;
+    const guild = legitChannel.guild;
+
+    const lockRes = await this.locks.runExclusive(`sticky_legit:${guild.id}`, async () => {
+      const freshCfg = this.db.getOrCreateGuildConfig(guild.id);
+      let stickyMsg = null;
+
+      if (freshCfg.legitCheckStickyMessageId) {
+        stickyMsg = await legitChannel.messages
+          .fetch(freshCfg.legitCheckStickyMessageId)
+          .catch(() => null);
+      }
+
+      if (!stickyMsg && this.client.user?.id) {
+        const recent = await legitChannel.messages.fetch({ limit: 10 }).catch(() => null);
+        if (recent) {
+          stickyMsg =
+            Array.from(recent.values()).find(
+              (m) => m.author?.id === this.client.user.id && !m.webhookId
+            ) || null;
+          if (stickyMsg) {
+            this.db.updateGuildConfig(guild.id, { legitCheckStickyMessageId: stickyMsg.id });
+          }
+        }
+      }
+
+      if (!stickyMsg) return;
+
+      const payload = buildLegitCheckInfoPayload(freshCfg, guild, count);
+      await stickyMsg
+        .edit({
+          components: payload.components,
+          flags: MessageFlags.IsComponentsV2,
+          allowedMentions: safeAllowedMentions(),
+        })
+        .catch((err) => {
+          this.logger.warn('Nie udało się zaktualizować licznika w panelu #legit-check:', err.message);
+        });
+    });
+
+    if (!lockRes.acquired) {
+      const existing = this.stickyRefreshPending.get(guild.id);
+      if (existing?.mode === 'repost') {
+        existing.count = count;
+      } else {
+        this.stickyRefreshPending.set(guild.id, {
+          mode: 'edit',
+          channel: legitChannel,
+          count,
+        });
+      }
+      return;
+    }
+
+    await this.drainPendingStickyUpdate(guild.id);
+  }
+
+  async drainPendingStickyUpdate(guildId) {
+    const pending = this.stickyRefreshPending.get(guildId);
+    if (!pending) return;
+    this.stickyRefreshPending.delete(guildId);
+
+    const latestCount =
+      typeof pending.count === 'number'
+        ? pending.count
+        : this.legitCounter?.getCount?.(guildId) ?? null;
+
+    if (pending.mode === 'repost') {
+      await this.refreshLegitCheckStickyMessage(pending.channel, pending.guildConfig, latestCount);
+    } else if (typeof latestCount === 'number') {
+      await this.updateLegitCheckStickyCount(pending.channel, latestCount);
+    }
   }
 
   /**
@@ -1334,8 +1467,8 @@ class TicketService {
         messageId: sentMsg.id,
       });
 
-      await this.refreshLegitCheckStickyMessage(legitChannel, guildConfig);
-      await this.legitCounter?.recordVouch(legitChannel);
+      const updatedCount = await this.legitCounter?.recordVouch(legitChannel, { updateSticky: false });
+      await this.refreshLegitCheckStickyMessage(legitChannel, guildConfig, updatedCount);
 
       const updated = this.db.getTicketById(guild.id, matchedTicket.id);
       await this.autoCloseTicketAfterVouch(

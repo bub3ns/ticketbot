@@ -20,6 +20,7 @@ const { RaffleManager } = require('./services/raffle');
 const { LegitCheckCounter } = require('./services/legitCounter');
 const { ReviewsCounter } = require('./services/reviewsCounter');
 const { TicketService } = require('./services/ticketService');
+const { SupportTicketService } = require('./services/supportTicketService');
 const { DEFAULT_AVATAR_PATH, DEFAULT_BANNER_PATH } = require('./services/ui');
 const { createInteractionHandler } = require('./handlers/interactionHandler');
 const { deployCommands } = require('./deploy-commands');
@@ -138,6 +139,16 @@ async function main() {
       reviewsCounter,
     });
 
+    const supportTicketService = new SupportTicketService({
+      client,
+      db,
+      logger,
+      locks,
+    });
+
+    legitCounter.onCountSynced = (channel, count) =>
+      ticketService.updateLegitCheckStickyCount(channel, count);
+
     const handleInteraction = createInteractionHandler({
       client,
       db,
@@ -146,6 +157,7 @@ async function main() {
       locks,
       raffleManager,
       ticketService,
+      supportTicketService,
       legitCounter,
       reviewsCounter,
     });
@@ -197,6 +209,13 @@ async function main() {
       });
     });
 
+    // Nasłuch na edycję wiadomości na #legit-check (usuwa zedytowane na niepoprawny wzór i przelicza licznik)
+    client.on(Events.MessageUpdate, (oldMessage, newMessage) => {
+      ticketService.handleLegitCheckMessageUpdate(oldMessage, newMessage).catch((err) => {
+        logger.warn('Błąd obsługi edycji wiadomości na #legit-check:', err?.message || err);
+      });
+    });
+
     // Aktualizuj liczniki #legit-check oraz #opinie po usunięciu wiadomości (także starych/niezcache'owanych)
     client.on(Events.MessageDelete, (message) => {
       if (!message?.guildId) return;
@@ -222,7 +241,7 @@ async function main() {
       });
     });
 
-    // Jeśli kanał ticketa zostanie usunięty ręcznie przez moderatora, oznacz ticket jako CLOSED i zatrzymaj losowanie
+    // Jeśli kanał ticketa (wymiany lub pomocy) zostanie usunięty ręcznie przez moderatora, oznacz go jako CLOSED
     client.on(Events.ChannelDelete, (channel) => {
       if (!channel.guildId) return;
       try {
@@ -231,6 +250,11 @@ async function main() {
           raffleManager.cancelRaffle(ticket.id);
           db.closeTicket(channel.guildId, ticket.id, 'manual-delete', 'Kanał został usunięty ręcznie');
           logger.info(`Ticket #${ticket.ticketNumber} oznaczony jako CLOSED (kanał usunięty ręcznie).`);
+        }
+        const supportTicket = db.getSupportTicketByChannel(channel.guildId, channel.id);
+        if (supportTicket && supportTicket.status !== 'CLOSED') {
+          db.closeSupportTicket(channel.guildId, supportTicket.id, 'manual-delete', 'Kanał został usunięty ręcznie');
+          logger.info(`Ticket pomocy #${supportTicket.ticketNumber} oznaczony jako CLOSED (kanał usunięty ręcznie).`);
         }
       } catch (err) {
         logger.error('Błąd obsługi zdarzenia ChannelDelete:', err);

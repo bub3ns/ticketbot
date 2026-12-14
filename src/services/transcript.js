@@ -79,11 +79,17 @@ function buildSafeHtmlTranscript(ticket, messages, guildName) {
     })
     .join('\n');
 
+  const isSupport = ticket.categoryType === 'support';
   const metaLines = [
     `<li><strong>Serwer Discord:</strong> ${escapeHtml(guildName || ticket.guildId)}</li>`,
-    `<li><strong>Ticket #:</strong> ${escapeHtml(ticket.ticketNumber)} (${escapeHtml(category?.label || ticket.categoryType)})</li>`,
-    `<li><strong>Twórca (ID):</strong> ${escapeHtml(ticket.creatorId)}</li>`,
-    ticket.claimedBy ? `<li><strong>Sprzedawca (ID):</strong> ${escapeHtml(ticket.claimedBy)}</li>` : '',
+    `<li><strong>${isSupport ? 'Ticket pomocy #' : 'Ticket #'}:</strong> ${escapeHtml(ticket.ticketNumber)} (${escapeHtml(category?.label || ticket.categoryType)})</li>`,
+    `<li><strong>${isSupport ? 'Zgłaszający (ID)' : 'Twórca (ID)'}:</strong> ${escapeHtml(ticket.creatorId)}</li>`,
+    ticket.claimedBy
+      ? `<li><strong>${isSupport ? 'Obsługujący (ID)' : 'Sprzedawca (ID)'}:</strong> ${escapeHtml(ticket.claimedBy)}</li>`
+      : '',
+    isSupport && ticket.subject
+      ? `<li><strong>Temat:</strong> ${escapeHtml(ticket.subject)}</li>`
+      : '',
     fromMethod && toMethod
       ? `<li><strong>Wymiana:</strong> ${escapeHtml(fromMethod.label)} → ${escapeHtml(toMethod.label)}</li>`
       : '',
@@ -138,8 +144,9 @@ async function generateTranscriptAttachment(channel, ticket) {
   const messages = await fetchChannelMessages(channel);
   const html = buildSafeHtmlTranscript(ticket, messages, channel.guild?.name);
   const buffer = Buffer.from(html, 'utf8');
+  const prefix = ticket.categoryType === 'support' ? 'transcript-pomoc' : 'transcript-ticket';
   return new AttachmentBuilder(buffer, {
-    name: `transcript-ticket-${ticket.ticketNumber}.html`,
+    name: `${prefix}-${ticket.ticketNumber}.html`,
   });
 }
 

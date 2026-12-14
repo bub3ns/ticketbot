@@ -229,6 +229,65 @@ function canCloseTicket(member, ticket, guildConfig) {
   return true;
 }
 
+/**
+ * Sprawdza uprawnienia Moderatora (Admin lub posiadanie roli Moderatora / Pomocy).
+ */
+function isModerator(member, guildConfig) {
+  if (!member) return false;
+  if (isAdmin(member, guildConfig)) return true;
+
+  if (guildConfig?.supportRoleId) {
+    return Boolean(member.roles?.cache?.has(guildConfig.supportRoleId));
+  }
+
+  if (member.roles?.cache) {
+    for (const role of member.roles.cache.values()) {
+      if (role.id === member.guild?.id || role.managed) continue;
+      if (/^@?(?:moderator|support|pomoc)/i.test(role.name)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Sprawdza uprawnienia obsługi ticketów pomocy ("Chciałbym otrzymać pomoc."):
+ * Administracja + osobna rola Moderatora + Realizatorzy.
+ */
+function isSupportStaff(member, guildConfig) {
+  if (!member) return false;
+  return (
+    isAdmin(member, guildConfig) ||
+    isModerator(member, guildConfig) ||
+    isSeller(member, guildConfig)
+  );
+}
+
+/**
+ * Czy użytkownik może odprzejmować ticket pomocy?
+ * Wyłącznie aktualny obsługujący (claimer) lub Administrator.
+ */
+function canActAsSupportClaimer(member, ticket, guildConfig) {
+  if (!member || !ticket) return false;
+  if (isAdmin(member, guildConfig)) return true;
+  return Boolean(ticket.claimedBy && ticket.claimedBy === member.id && isSupportStaff(member, guildConfig));
+}
+
+/**
+ * Czy użytkownik może zamknąć ticket pomocy?
+ * Administrator lub obsługa pomocy (Moderator / Realizator); gdy ticket jest przejęty — tylko przejmujący lub Admin.
+ */
+function canCloseSupportTicket(member, ticket, guildConfig) {
+  if (!member || !ticket) return false;
+  if (isAdmin(member, guildConfig)) return true;
+  if (!isSupportStaff(member, guildConfig)) return false;
+  if (ticket.claimedBy) {
+    return ticket.claimedBy === member.id;
+  }
+  return true;
+}
+
 module.exports = {
   isGuildOwner,
   parseRoleLimitGrosze,
@@ -238,8 +297,12 @@ module.exports = {
   getAllSavedLimitRoleIds,
   isAdmin,
   isSeller,
+  isModerator,
+  isSupportStaff,
   resolveSellerLimitGrosze,
   canActAsClaimer,
+  canActAsSupportClaimer,
   canEditTicket,
   canCloseTicket,
+  canCloseSupportTicket,
 };
