@@ -1274,6 +1274,15 @@ function isExchangeCompletedReason(reason) {
   return normalized === 'wymiana zrealizowana' || normalized.startsWith('wymiana zrealizowana');
 }
 
+function isTicketEligibleForReview(ticket) {
+  if (!ticket || ticket.categoryType === 'support') return false;
+  return (
+    ticket.status === 'COMPLETED' ||
+    Boolean(ticket.completedAt) ||
+    (ticket.status === 'CLOSED' && isExchangeCompletedReason(ticket.closeReason))
+  );
+}
+
 function formatStars(rating) {
   const n = Math.min(5, Math.max(1, Math.round(Number(rating) || 1)));
   return '⭐'.repeat(n) + '☆'.repeat(5 - n);
@@ -1318,7 +1327,7 @@ function buildReviewPromptDmPayload({ guildName, ticket, exchangerId, exchangerL
         '',
         disabled
           ? 'Twoja opinia została już zapisana i opublikowana. Dziękujemy!'
-          : 'Twoja wymiana została zamknięta jako **Wymiana Zrealizowana**.\nKliknij przycisk **Wystaw opinię** poniżej, aby otworzyć okienko i ocenić transakcję (1–5 ⭐ + opcjonalna treść).',
+          : 'Twoja wymiana została oznaczona jako **Zrealizowana**.\nKliknij przycisk **Wystaw opinię** poniżej, aby otworzyć okienko i ocenić transakcję (1–5 ⭐ + opcjonalna treść).',
       ]
         .filter((line) => line !== null)
         .join('\n')
@@ -1469,7 +1478,7 @@ function buildPublishedReviewPayload({
   const container = new ContainerBuilder()
     .setAccentColor(accentColor)
     .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(`### ⭐ Nowa opinia — Ticket #${ticket.ticketNumber}`),
+      new TextDisplayBuilder().setContent('### \u2800\u2800\u2800\u2800\u2800\u2800\u2800⭐ Nowa opinia ⭐'),
       new TextDisplayBuilder().setContent(infoLines.join('\n'))
     )
     .addSeparatorComponents(smallDivider())
@@ -1545,6 +1554,7 @@ module.exports = {
   isAutoVouchAllowed,
   matchesLegitCheckPattern,
   isExchangeCompletedReason,
+  isTicketEligibleForReview,
   formatStars,
   buildReviewPromptDmPayload,
   buildReviewModal,

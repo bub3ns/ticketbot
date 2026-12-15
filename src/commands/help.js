@@ -257,6 +257,68 @@ const HELP_DOCS = Object.freeze({
     ],
   },
 
+  orders: {
+    name: 'orders',
+    role: 'Wszyscy / Realizator',
+    short: 'System zamówień (`ORD-XXXX`): podgląd własnych wymian, kolejki do przejęcia, pełnej listy i szczegółów.',
+    subcommands: [
+      {
+        usage: '/orders moje [status]',
+        desc: 'Wyświetla listę Twoich zamówień wymiany wraz z aktualnym statusem i realizatorem.',
+        params: ['`status` *(opcjonalny, wybór)* — `Wszystkie`, `Aktywne`, `Zrealizowane`, `Zamknięte`.'],
+      },
+      {
+        usage: '/orders kolejka',
+        desc: '*(Realizator / Admin)* Pokazuje otwarte zamówienia oczekujące na przejęcie z linkami do kanałów.',
+        params: ['*Brak parametrów.*'],
+      },
+      {
+        usage: '/orders lista [status] [klient] [realizator] [strona]',
+        desc: '*(Realizator / Admin)* Pełny rejestr zamówień serwera z filtrami i podsumowaniem wolumenu.',
+        params: [
+          '`status` *(opcjonalny, wybór)* — filtr statusu zamówienia.',
+          '`klient` / `realizator` *(opcjonalny, Użytkownik)* — filtr po kliencie lub realizatorze.',
+          '`strona` *(opcjonalny, Liczba)* — numer strony wyników.',
+        ],
+      },
+      {
+        usage: '/orders info <numer>',
+        desc: 'Wyświetla szczegóły zamówienia `ORD-XXXX` (para, kwota, status Legit Check i opinii ⭐).',
+        params: ['`numer` *(wymagany, Liczba)* — numer zamówienia / ticketa.'],
+      },
+    ],
+    examples: [
+      '`/orders moje` — sprawdź swoje zamówienia',
+      '`/orders kolejka` — otwarte zlecenia do przejęcia',
+      '`/orders info numer:5` — szczegóły zamówienia `ORD-0005`',
+    ],
+  },
+
+  safetycheck: {
+    name: 'safetycheck',
+    role: 'Realizator / Administrator',
+    short: 'Audyt bezpieczeństwa systemu (Worker Threads, SQLite, uprawnienia) oraz ocena ryzyka klienta.',
+    subcommands: [
+      {
+        usage: '/safetycheck system',
+        desc: '*(Administrator)* Sprawdza integralność SQLite, żywotność i ping wątków Worker Threads, uprawnienia bota, 7 kategorii cenowych oraz ochronę `#legit-check`.',
+        params: ['*Brak parametrów.*'],
+      },
+      {
+        usage: '/safetycheck user <uzytkownik> [kwota_pln]',
+        desc: '*(Realizator / Admin)* Ocenia profil ryzyka klienta (wiek konta, czarna lista, historia wymian, nieukończone tickety w 24h).',
+        params: [
+          '`uzytkownik` *(wymagany, Użytkownik)* — klient do sprawdzenia.',
+          '`kwota_pln` *(opcjonalny, Liczba)* — opcjonalna planowana kwota wymiany w PLN.',
+        ],
+      },
+    ],
+    examples: [
+      '`/safetycheck system` — pełny audyt zdrowia i bezpieczeństwa bota',
+      '`/safetycheck user uzytkownik:@Jan kwota_pln:1000` — ocena ryzyka transakcji',
+    ],
+  },
+
   kalkulator: {
     name: 'kalkulator',
     role: 'Wszyscy',
@@ -309,10 +371,13 @@ function buildOverviewPayload(guild) {
 
   const userLines = [
     `> ${arrow} \`/kalkulator\` — ${HELP_DOCS.kalkulator.short}`,
+    `> ${arrow} \`/orders moje\` — podgląd własnych zamówień i ich statusu`,
     `> ${arrow} \`/help [komenda]\` — ${HELP_DOCS.help.short}`,
   ];
 
   const sellerLines = [
+    `> ${arrow} \`/orders\` — ${HELP_DOCS.orders.short}`,
+    `> ${arrow} \`/safetycheck\` — ${HELP_DOCS.safetycheck.short}`,
     `> ${arrow} \`/seller\` — ${HELP_DOCS.seller.short}`,
     `> ${arrow} \`/ticket\` — ${HELP_DOCS.ticket.short}`,
   ];

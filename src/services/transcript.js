@@ -45,7 +45,10 @@ function buildSafeHtmlTranscript(ticket, messages, guildName) {
       const time = escapeHtml(new Date(msg.createdTimestamp).toISOString().replace('T', ' ').slice(0, 19) + ' UTC');
       const content = escapeHtml(msg.content || '').replace(/\n/g, '<br>');
 
-      const attachmentsHtml = Array.from(msg.attachments?.values() || [])
+      const attachmentsList = Array.isArray(msg.attachments)
+        ? msg.attachments
+        : Array.from(msg.attachments?.values() || []);
+      const attachmentsHtml = attachmentsList
         .filter((att) => isSafeHttpUrl(att.url))
         .map((att) => {
           const safeUrl = escapeHtml(att.url);
@@ -140,9 +143,45 @@ function buildSafeHtmlTranscript(ticket, messages, guildName) {
 </html>`;
 }
 
-async function generateTranscriptAttachment(channel, ticket) {
+function serializeMessagesForWorker(messages) {
+  return messages.map((msg) => ({
+    author: {
+      tag: msg.author?.tag || null,
+      username: msg.author?.username || 'Nieznany',
+      id: msg.author?.id || '0',
+      bot: Boolean(msg.author?.bot),
+    },
+    createdTimestamp: msg.createdTimestamp || Date.now(),
+    content: msg.content || '',
+    attachments: Array.from(msg.attachments?.values() || []).map((att) => ({
+      url: att.url,
+      name: att.name || 'zalacznik',
+    })),
+    embeds: (msg.embeds || []).map((emb) => ({
+      title: emb.title || null,
+      description: emb.description || null,
+    })),
+  }));
+}
+
+async function generateTranscriptAttachment(channel, ticket, { workerPool = null } = {}) {
   const messages = await fetchChannelMessages(channel);
-  const html = buildSafeHtmlTranscript(ticket, messages, channel.guild?.name);
+  let html;
+  if (workerPool && typeof workerPool.run === 'function') {
+    try {
+      const res = await workerPool.run('build_transcript', {
+        ticket,
+        messages: serializeMessagesForWorker(messages),
+        guildName: channel.guild?.name || null,
+      });
+      html = res?.html;
+    } catch {
+      html = null;
+    }
+  }
+  if (!html) {
+    html = buildSafeHtmlTranscript(ticket, messages, channel.guild?.name);
+  }
   const buffer = Buffer.from(html, 'utf8');
   const prefix = ticket.categoryType === 'support' ? 'transcript-pomoc' : 'transcript-ticket';
   return new AttachmentBuilder(buffer, {
@@ -152,5 +191,6 @@ async function generateTranscriptAttachment(channel, ticket) {
 
 module.exports = {
   buildSafeHtmlTranscript,
+  serializeMessagesForWorker,
   generateTranscriptAttachment,
 };

@@ -29,6 +29,7 @@ const {
   getSupportIssueTypeLabel,
 } = require('./ui');
 const { generateTranscriptAttachment } = require('./transcript');
+const { findExistingChannelBySlug } = require('./serverSetup');
 
 const MAX_OPEN_SUPPORT_TICKETS_PER_USER = 1;
 const SUPPORT_BLACKLIST_DURATION_MS = 10 * 60 * 1000; // 10 minut
@@ -43,12 +44,13 @@ const VALID_SUPPORT_ISSUE_TYPES = new Set(SUPPORT_ISSUE_TYPES.map((t) => t.id));
  * - dedykowane komunikaty (Zgłaszający / Moderator / Obsługujący) i opcjonalny osobny kanał logów pomocy.
  */
 class SupportTicketService {
-  constructor({ client, db, logger, locks, ephemeralTracker = null }) {
+  constructor({ client, db, logger, locks, ephemeralTracker = null, workerPool = null }) {
     this.client = client;
     this.db = db;
     this.logger = logger;
     this.locks = locks;
     this.ephemeralTracker = ephemeralTracker;
+    this.workerPool = workerPool;
   }
 
   formatSupportChannelName(ticketNumber) {
@@ -56,11 +58,22 @@ class SupportTicketService {
   }
 
   resolveSupportCategoryId(guild, guildConfig) {
-    const candidateIds = [guildConfig.otherCategoryId, guildConfig.defaultCategoryId].filter(Boolean);
-    for (const id of candidateIds) {
-      const ch = guild.channels.cache.get(id);
+    if (guildConfig.otherCategoryId && guild?.channels?.cache) {
+      const ch = guild.channels.cache.get(guildConfig.otherCategoryId);
       if (ch && ch.type === ChannelType.GuildCategory) {
         return ch.id;
+      }
+    }
+
+    const autoSupport = findExistingChannelBySlug(guild, ChannelType.GuildCategory, 'pomoc');
+    if (autoSupport) {
+      return autoSupport.id;
+    }
+
+    if (guildConfig.defaultCategoryId && guild?.channels?.cache) {
+      const fallback = guild.channels.cache.get(guildConfig.defaultCategoryId);
+      if (fallback && fallback.type === ChannelType.GuildCategory) {
+        return fallback.id;
       }
     }
     return null;
@@ -811,7 +824,9 @@ class SupportTicketService {
       let transcriptBuffer = null;
       let transcriptFileName = `transcript-pomoc-${ticket.ticketNumber}.html`;
       try {
-        const att = await generateTranscriptAttachment(interaction.channel, updated);
+        const att = await generateTranscriptAttachment(interaction.channel, updated, {
+          workerPool: this.workerPool,
+        });
         transcriptBuffer = att.attachment;
         transcriptFileName = att.name;
       } catch (err) {

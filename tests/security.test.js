@@ -532,9 +532,9 @@ test('Ticket channel naming uses <ZMetoda>-<NaMetoda>-<kwota>-<id> and LTC valid
   assert.equal(pickLimitRoleIdForAmount(cfg, 250), '999');
   assert.equal(pickLimitRoleIdForAmount(cfg, 0), '999');
 
-  // Verify all 8 organized commands serialize cleanly and are documented in /help within Discord limits
+  // Verify all 10 organized commands serialize cleanly and are documented in /help within Discord limits
   const { HELP_DOCS, buildOverviewPayload, buildCommandDetailPayload } = require('../src/commands/help');
-  assert.equal(commandsList.length, 8);
+  assert.equal(commandsList.length, 10);
   const overview = buildOverviewPayload(null);
   assert.equal(overview.flags, MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
 
@@ -1029,6 +1029,8 @@ test('Review system: trigger reason, DM prompt, 1-5 star modal, published card, 
     comment: 'Super szybka wymiana!',
   });
   const cardStr = JSON.stringify(published.components[0].toJSON());
+  assert.ok(cardStr.includes('⭐ Nowa opinia ⭐'));
+  assert.equal(cardStr.includes('Ticket #7'), false);
   assert.ok(cardStr.includes('Twórca opinii'));
   assert.ok(cardStr.includes('Nick exchangera'));
   assert.ok(cardStr.includes('Czas realizacji'));
@@ -1818,6 +1820,146 @@ test('Support ticket upgrades: dynamic claim/unclaim menu, issue_type modal, rem
   }
 });
 
+test('Auto-routing routes exchange tickets across all 7 PLN tiers ((0-20)..(1000+) PLN) and support tickets to Pomoc', () => {
+  const { ChannelType } = require('discord.js');
+  const { TicketService } = require('../src/services/ticketService');
+  const { SupportTicketService } = require('../src/services/supportTicketService');
+  const { parsePriceTierCategoryName } = require('../src/services/serverSetup');
+
+  assert.deepEqual(parsePriceTierCategoryName('(0-20) PLN'), { min: 0, max: 20 });
+  assert.deepEqual(parsePriceTierCategoryName('(20-50) PLN'), { min: 20, max: 50 });
+  assert.deepEqual(parsePriceTierCategoryName('(50-100) PLN'), { min: 50, max: 100 });
+  assert.deepEqual(parsePriceTierCategoryName('(100-200) PLN'), { min: 100, max: 200 });
+  assert.deepEqual(parsePriceTierCategoryName('(200-500) PLN'), { min: 200, max: 500 });
+  assert.deepEqual(parsePriceTierCategoryName('(500-1000) PLN'), { min: 500, max: 1000 });
+  assert.deepEqual(parsePriceTierCategoryName('(1000+) PLN'), { min: 1000, max: Infinity });
+  assert.deepEqual(parsePriceTierCategoryName('$ | Wymiana (0→20)'), { min: 0, max: 20 });
+  assert.deepEqual(parsePriceTierCategoryName('$ | Wymiana (200+)'), { min: 200, max: Infinity });
+  assert.equal(parsePriceTierCategoryName('× 🎫・TICKET'), null);
+  assert.equal(parsePriceTierCategoryName('ADMINISTRACJA'), null);
+
+  const mockGuild = {
+    id: '1581364923915698242',
+    channels: {
+      cache: new Map([
+        ['cat_0_20', { id: 'cat_0_20', type: ChannelType.GuildCategory, name: '(0-20) PLN' }],
+        ['cat_20_50', { id: 'cat_20_50', type: ChannelType.GuildCategory, name: '(20-50) PLN' }],
+        ['cat_50_100', { id: 'cat_50_100', type: ChannelType.GuildCategory, name: '(50-100) PLN' }],
+        ['cat_100_200', { id: 'cat_100_200', type: ChannelType.GuildCategory, name: '(100-200) PLN' }],
+        ['cat_200_500', { id: 'cat_200_500', type: ChannelType.GuildCategory, name: '(200-500) PLN' }],
+        ['cat_500_1000', { id: 'cat_500_1000', type: ChannelType.GuildCategory, name: '(500-1000) PLN' }],
+        ['cat_1000_plus', { id: 'cat_1000_plus', type: ChannelType.GuildCategory, name: '(1000+) PLN' }],
+        ['cat_pomoc', { id: 'cat_pomoc', type: ChannelType.GuildCategory, name: '❓ | Pomoc' }],
+        ['cat_ticket', { id: 'cat_ticket', type: ChannelType.GuildCategory, name: '× 🎫・TICKET' }],
+      ]),
+    },
+  };
+
+  const ticketSvc = new TicketService({
+    client: { user: { id: 'bot1' } },
+    db: {},
+    logger: { warn: () => {}, error: () => {}, info: () => {} },
+    locks: {},
+    raffleManager: {},
+  });
+  const supportSvc = new SupportTicketService({
+    client: { user: { id: 'bot1' } },
+    db: {},
+    logger: { warn: () => {}, error: () => {}, info: () => {} },
+    locks: {},
+  });
+
+  // Even when guildConfig has NO category IDs saved (all null), auto-discovery routes every tier accurately!
+  const emptyCfg = {};
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 1000), 'cat_0_20');
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 2000), 'cat_0_20');
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 2001), 'cat_20_50');
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 5000), 'cat_20_50');
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 5001), 'cat_50_100');
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 10000), 'cat_50_100');
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 10001), 'cat_100_200');
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 20000), 'cat_100_200');
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 20001), 'cat_200_500');
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 50000), 'cat_200_500');
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 50001), 'cat_500_1000');
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 100000), 'cat_500_1000');
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 100001), 'cat_1000_plus');
+  assert.equal(ticketSvc.resolveTargetCategoryId(mockGuild, emptyCfg, 'exchange', 250000), 'cat_1000_plus');
+  assert.equal(supportSvc.resolveSupportCategoryId(mockGuild, emptyCfg), 'cat_pomoc');
+});
+
+test('LegitCheckCounter updates channel name with →count and persists rename timestamps in DB', async () => {
+  const { PermissionFlagsBits } = require('discord.js');
+  const { TicketDatabase } = require('../src/db/database');
+  const { LegitCheckCounter } = require('../src/services/legitCounter');
+
+  const db = new TicketDatabase(':memory:');
+  try {
+    const guildId = '111111111111111111';
+    const chanId = '222222222222222222';
+    db.updateGuildConfig(guildId, { legitCheckChannelId: chanId });
+
+    const renamedTo = [];
+    const fakeChannel = {
+      id: chanId,
+      name: '│✅・legitˑcheck→4',
+      isTextBased: () => true,
+      setName: async (newName) => {
+        fakeChannel.name = newName;
+        renamedTo.push(newName);
+      },
+      messages: {
+        fetch: async () => {
+          const map = new Map([
+            ['m1', { id: 'm1', author: { bot: false }, webhookId: null, content: '+rep <@1449759870462066782> wymiana 150.00 PLN BLIK na PSC' }],
+            ['m2', { id: 'm2', author: { bot: false }, webhookId: null, content: '+rep <@1449759870462066782> wymiana 70.00 PLN BLIK na SOL' }],
+            ['m3', { id: 'm3', author: { bot: false }, webhookId: null, content: '+rep <@1449759870462066782> wymiana 100.00 PLN BLIK na LTC' }],
+            ['m4', { id: 'm4', author: { bot: false }, webhookId: null, content: '+rep <@1449759870462066782> wymiana 30.00 PLN BLIK na LTC' }],
+            ['m5', { id: 'm5', author: { bot: false }, webhookId: null, content: '+rep <@1397165578648551576> wymiana 67.00 PLN BLIK na LTC' }],
+            ['m6', { id: 'm6', author: { bot: false }, webhookId: null, content: 'random invalid msg' }],
+          ]);
+          map.last = () => map.get('m6');
+          return map;
+        },
+      },
+    };
+    const fakeGuild = {
+      id: guildId,
+      channels: {
+        cache: new Map([[chanId, fakeChannel]]),
+        fetch: async () => fakeChannel,
+      },
+      members: {
+        me: {
+          permissionsIn: () => ({ has: (bit) => bit === PermissionFlagsBits.ManageChannels }),
+        },
+      },
+    };
+    fakeChannel.guild = fakeGuild;
+
+    const counter = new LegitCheckCounter({
+      db,
+      logger: { warn: () => {}, info: () => {} },
+    });
+    try {
+      const count = await counter.syncGuild(fakeGuild, fakeChannel, { updateSticky: false });
+      assert.equal(count, 5);
+      await counter.applyRename(fakeGuild, chanId);
+      assert.deepEqual(renamedTo, ['│✅・legitˑcheck→5']);
+      assert.equal(fakeChannel.name, '│✅・legitˑcheck→5');
+
+      // Persisted rename timestamps survive restart
+      const persisted = JSON.parse(db.getMeta(`legit_rename_ts:${guildId}`));
+      assert.equal(Array.isArray(persisted), true);
+      assert.equal(persisted.length, 1);
+    } finally {
+      counter.shutdown();
+    }
+  } finally {
+    db.close();
+  }
+});
+
 test('EphemeralReplyTracker deletes panel confirmation immediately on ticket close and auto-cleans before token expiry', async () => {
   const { EphemeralReplyTracker } = require('../src/services/ephemeralTracker');
   const tracker = new EphemeralReplyTracker({ autoCleanupMs: 50 });
@@ -1861,4 +2003,462 @@ test('EphemeralReplyTracker deletes panel confirmation immediately on ticket clo
   assert.equal(autoDeleted, 1);
 
   tracker.clearAll();
+});
+
+test('Review DM prompt is sent on handleCompleteTransaction, deduplicated, and allowed for COMPLETED tickets', async () => {
+  const { TicketDatabase } = require('../src/db/database');
+  const { TicketService } = require('../src/services/ticketService');
+  const { KeyedLock } = require('../src/security/rateLimit');
+  const { RaffleManager } = require('../src/services/raffle');
+  const { isTicketEligibleForReview } = require('../src/services/ui');
+
+  assert.equal(isTicketEligibleForReview({ categoryType: 'exchange', status: 'OPEN', completedAt: null }), false);
+  assert.equal(isTicketEligibleForReview({ categoryType: 'exchange', status: 'CLAIMED', completedAt: null }), false);
+  assert.equal(isTicketEligibleForReview({ categoryType: 'exchange', status: 'COMPLETED', completedAt: 123 }), true);
+  assert.equal(
+    isTicketEligibleForReview({
+      categoryType: 'exchange',
+      status: 'CLOSED',
+      completedAt: 123,
+      closeReason: 'Legit Check wystawiony ręcznie na #legit-check',
+    }),
+    true
+  );
+  assert.equal(
+    isTicketEligibleForReview({
+      categoryType: 'exchange',
+      status: 'CLOSED',
+      completedAt: null,
+      closeReason: 'Wymiana Zrealizowana',
+    }),
+    true
+  );
+  assert.equal(
+    isTicketEligibleForReview({
+      categoryType: 'support',
+      status: 'CLOSED',
+      completedAt: 123,
+      closeReason: 'Wymiana Zrealizowana',
+    }),
+    false
+  );
+
+  const db = new TicketDatabase(':memory:');
+  try {
+    const guildId = '111111111111111111';
+    const clientId = '333333333333333333';
+    const sellerId = '444444444444444444';
+    const sellerRoleId = '888888888888888888';
+    const cfg = db.updateGuildConfig(guildId, { sellerRoleId });
+
+    const ticket = db.createTicket({
+      guildId,
+      ticketNumber: 1,
+      channelId: '555555555555555555',
+      creatorId: clientId,
+      categoryType: 'exchange',
+      fromMethod: 'blik',
+      toMethod: 'ltc',
+      currencyCode: 'PLN',
+      amountOriginalCents: 10000,
+      amountGrosze: 10000,
+    });
+    assert.equal(db.claimTicket(guildId, ticket.id, sellerId), true);
+    const claimed = db.getTicketById(guildId, ticket.id);
+
+    const sentDms = [];
+    const fakeGuild = {
+      id: guildId,
+      name: 'Hanza Exchange',
+      ownerId: '999999999999999999',
+      channels: { cache: new Map(), fetch: async () => null },
+      emojis: { cache: new Map() },
+      roles: { everyone: { id: guildId }, cache: new Map() },
+    };
+    const fakeChannel = {
+      id: '555555555555555555',
+      guild: fakeGuild,
+      messages: { fetch: async () => null },
+      send: async () => ({ id: 'msg1' }),
+    };
+    const svc = new TicketService({
+      client: {
+        user: { id: '999999999999999999' },
+        users: {
+          fetch: async (uid) => {
+            if (uid === clientId) {
+              return {
+                id: clientId,
+                username: 'Client',
+                send: async (payload) => {
+                  sentDms.push(payload);
+                  return { id: 'dm1' };
+                },
+              };
+            }
+            return { id: uid, username: 'Exchanger', globalName: 'Exchanger' };
+          },
+        },
+      },
+      db,
+      logger: { warn: () => {}, error: () => {}, info: () => {} },
+      locks: new KeyedLock(),
+      raffleManager: new RaffleManager({ db, logger: { warn: () => {}, error: () => {} } }),
+    });
+
+    const sellerMember = {
+      id: sellerId,
+      guild: fakeGuild,
+      permissions: { has: () => false },
+      roles: { cache: new Map([[sellerRoleId, { id: sellerRoleId, name: 'Realizator' }]]) },
+    };
+
+    const res = await svc.handleCompleteTransaction(
+      {
+        guild: fakeGuild,
+        channel: fakeChannel,
+        member: sellerMember,
+        user: { id: sellerId, username: 'Exchanger', globalName: 'Exchanger' },
+      },
+      claimed,
+      cfg
+    );
+    assert.equal(res.ok, true);
+    assert.equal(sentDms.length, 1);
+    const btnId = sentDms[0].components[0].toJSON().components[0].custom_id;
+    assert.equal(btnId, `review:open:${guildId}:${ticket.id}`);
+
+    // Calling sendReviewPromptToClient again for the same ticket is deduplicated (no 2nd DM)
+    const updated = db.getTicketById(guildId, ticket.id);
+    const second = await svc.sendReviewPromptToClient(fakeGuild, updated);
+    assert.equal(second.ok, false);
+    assert.equal(second.reason, 'already_sent');
+    assert.equal(sentDms.length, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test('Auto-vouch (Wystaw automatycznie) adds :success: reaction to the webhook message on #legit-check', async () => {
+  const { PermissionFlagsBits } = require('discord.js');
+  const { TicketDatabase } = require('../src/db/database');
+  const { TicketService } = require('../src/services/ticketService');
+  const { KeyedLock } = require('../src/security/rateLimit');
+  const { RaffleManager } = require('../src/services/raffle');
+
+  const db = new TicketDatabase(':memory:');
+  try {
+    const guildId = '111111111111111111';
+    const legitChannelId = '222222222222222222';
+    const clientId = '333333333333333333';
+    const sellerId = '444444444444444444';
+    const cfg = db.updateGuildConfig(guildId, { legitCheckChannelId: legitChannelId });
+
+    const ticket = db.createTicket({
+      guildId,
+      ticketNumber: 1,
+      channelId: '555555555555555555',
+      creatorId: clientId,
+      categoryType: 'exchange',
+      fromMethod: 'blik',
+      toMethod: 'ltc',
+      currencyCode: 'PLN',
+      amountOriginalCents: 1500,
+      amountGrosze: 1500,
+    });
+    assert.equal(db.claimTicket(guildId, ticket.id, sellerId), true);
+    assert.equal(db.completeTicket(guildId, ticket.id, sellerId), true);
+    const completed = db.getTicketById(guildId, ticket.id);
+
+    const reactions = [];
+    const legitChannel = {
+      id: legitChannelId,
+      isTextBased: () => true,
+      fetchWebhooks: async () => [
+        {
+          owner: { id: '999999999999999999' },
+          send: async () => ({
+            id: 'wh-msg-1',
+            react: async (emoji) => reactions.push(emoji),
+          }),
+        },
+      ],
+      messages: { fetch: async () => new Map() },
+      send: async () => ({ id: 'sticky-2' }),
+      permissionOverwrites: { cache: new Map(), delete: async () => {} },
+    };
+    const fakeGuild = {
+      id: guildId,
+      name: 'Hanza Exchange',
+      channels: {
+        cache: new Map([[legitChannelId, legitChannel]]),
+        fetch: async (id) => (id === legitChannelId ? legitChannel : null),
+      },
+      members: {
+        me: {
+          permissionsIn: () => ({ has: (bit) => bit === PermissionFlagsBits.ManageWebhooks }),
+        },
+      },
+      emojis: {
+        cache: new Map([['1581722583483682868', { id: '1581722583483682868', name: 'success', animated: false }]]),
+      },
+      roles: { everyone: { id: guildId }, cache: new Map() },
+    };
+    legitChannel.guild = fakeGuild;
+
+    const svc = new TicketService({
+      client: { user: { id: '999999999999999999' }, users: { fetch: async () => null } },
+      db,
+      logger: { warn: () => {}, error: () => {}, info: () => {} },
+      locks: new KeyedLock(),
+      raffleManager: new RaffleManager({ db, logger: { warn: () => {}, error: () => {} } }),
+      legitCounter: { recordVouch: async () => 8 },
+    });
+
+    const res = await svc.handleAutoVouch(
+      {
+        guild: fakeGuild,
+        user: {
+          id: clientId,
+          username: 'Klient',
+          globalName: 'Klient',
+          displayAvatarURL: () => 'https://cdn.discordapp.com/embed/avatars/0.png',
+        },
+        member: { displayName: 'Klient' },
+        message: { edit: async () => {} },
+      },
+      completed,
+      cfg
+    );
+
+    assert.equal(res.ok, true);
+    assert.deepEqual(reactions, ['1581722583483682868']);
+  } finally {
+    db.close();
+  }
+});
+
+test('WorkerPool runs parallel tasks and offloads HTML transcripts safely on worker threads', async () => {
+  const { WorkerPool } = require('../src/services/workerPool');
+  const { generateTranscriptAttachment } = require('../src/services/transcript');
+
+  const pool = new WorkerPool({ size: 2 });
+  try {
+    const [p1, p2, metrics] = await Promise.all([
+      pool.ping(),
+      pool.ping(),
+      pool.run('compute_order_metrics', {
+        orders: [
+          { status: 'OPEN', fromMethod: 'blik', toMethod: 'ltc', amountGrosze: 5000, completedAt: null },
+          { status: 'CLOSED', fromMethod: 'blik', toMethod: 'ltc', amountGrosze: 10000, completedAt: Date.now() },
+        ],
+      }),
+    ]);
+
+    assert.equal(p1.ok, true);
+    assert.equal(p2.ok, true);
+    assert.equal(metrics.total, 2);
+    assert.equal(metrics.completedVolumeGrosze, 10000);
+    assert.equal(metrics.topPairs[0].pair, 'blik->ltc');
+
+    // Offload HTML transcript generation to worker thread with XSS payload
+    const fakeMessages = new Map([
+      [
+        'm1',
+        {
+          id: 'm1',
+          author: { id: '111', username: '<b>Evil</b>', tag: '<b>Evil</b>#0001', bot: false },
+          createdTimestamp: Date.now(),
+          content: '<script>alert("xss")</script> hello',
+          attachments: new Map(),
+          embeds: [],
+        },
+      ],
+    ]);
+    fakeMessages.last = () => fakeMessages.get('m1');
+    const fakeChannel = {
+      guild: { name: 'Hanza Exchange' },
+      messages: { fetch: async () => fakeMessages },
+    };
+    const att = await generateTranscriptAttachment(
+      fakeChannel,
+      {
+        ticketNumber: 99,
+        guildId: '111',
+        creatorId: '222',
+        categoryType: 'exchange',
+        fromMethod: 'blik',
+        toMethod: 'ltc',
+        currencyCode: 'PLN',
+        amountOriginalCents: 10000,
+        amountGrosze: 10000,
+      },
+      { workerPool: pool }
+    );
+    const html = att.attachment.toString('utf8');
+    assert.ok(html.includes('Content-Security-Policy'));
+    assert.equal(html.includes('<script>alert("xss")</script>'), false);
+    assert.ok(html.includes('&lt;script&gt;'));
+
+    const stats = pool.getStats();
+    assert.equal(stats.poolSize, 2);
+    assert.equal(stats.aliveWorkers, 2);
+    assert.ok(stats.completedTasks >= 4);
+  } finally {
+    await pool.shutdown();
+  }
+});
+
+test('Safety Checks evaluate transaction risk, build alerts, and audit guild + SQLite + WorkerPool', async () => {
+  const { ChannelType, PermissionFlagsBits } = require('discord.js');
+  const { TicketDatabase } = require('../src/db/database');
+  const { WorkerPool } = require('../src/services/workerPool');
+  const {
+    evaluateTicketSafety,
+    buildTicketSafetyAlertPayload,
+    runGuildSafetyAudit,
+  } = require('../src/services/safetyChecks');
+
+  const db = new TicketDatabase(':memory:');
+  const pool = new WorkerPool({ size: 2 });
+  try {
+    const guildId = '111111111111111111';
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+
+    // 1. Trusted old user + small exchange -> LOW risk
+    const low = evaluateTicketSafety({
+      db,
+      guildId,
+      user: { id: '222', createdTimestamp: now - 365 * dayMs },
+      amountPlnGrosze: 5000,
+      fromMethod: 'blik',
+      toMethod: 'ltc',
+      now,
+    });
+    assert.equal(low.riskLevel, 'LOW');
+    assert.equal(low.warnings.length, 0);
+
+    // 2. Brand new account (< 7 days) + high amount (1500 PLN) + psc_no_receipt -> HIGH risk
+    const high = evaluateTicketSafety({
+      db,
+      guildId,
+      user: { id: '333', createdTimestamp: now - 2 * dayMs },
+      amountPlnGrosze: 150000,
+      fromMethod: 'psc_no_receipt',
+      toMethod: 'ltc',
+      now,
+    });
+    assert.equal(high.riskLevel, 'HIGH');
+    assert.ok(high.warnings.some((w) => w.code === 'NEW_ACCOUNT_CRITICAL'));
+    assert.ok(high.warnings.some((w) => w.code === 'HIGH_VALUE_EXCHANGE'));
+    assert.ok(high.warnings.some((w) => w.code === 'PSC_NO_RECEIPT'));
+
+    const alertPayload = buildTicketSafetyAlertPayload(high, null);
+    const alertJson = JSON.stringify(alertPayload.components[0].toJSON());
+    assert.ok(alertJson.includes('Safety Check'));
+    assert.ok(alertJson.includes('WYSOKIE RYZYKO'));
+
+    // 3. System audit checks SQLite integrity and live WorkerPool ping
+    const fakeGuild = {
+      id: guildId,
+      roles: { everyone: { id: guildId }, cache: new Map() },
+      channels: {
+        cache: new Map([
+          ['c1', { id: 'c1', type: ChannelType.GuildCategory, name: '(0-20) PLN' }],
+          ['c2', { id: 'c2', type: ChannelType.GuildCategory, name: '(20-50) PLN' }],
+          ['c3', { id: 'c3', type: ChannelType.GuildCategory, name: '(50-100) PLN' }],
+          ['c4', { id: 'c4', type: ChannelType.GuildCategory, name: '(100-200) PLN' }],
+          ['c5', { id: 'c5', type: ChannelType.GuildCategory, name: '(200-500) PLN' }],
+          ['c6', { id: 'c6', type: ChannelType.GuildCategory, name: '(500-1000) PLN' }],
+          ['c7', { id: 'c7', type: ChannelType.GuildCategory, name: '(1000+) PLN' }],
+          ['c8', { id: 'c8', type: ChannelType.GuildCategory, name: '❓ | Pomoc' }],
+        ]),
+        fetch: async () => null,
+      },
+      members: {
+        me: {
+          permissions: { has: () => true },
+          permissionsIn: () => ({ has: () => true }),
+        },
+      },
+    };
+    const audit = await runGuildSafetyAudit({
+      guild: fakeGuild,
+      db,
+      workerPool: pool,
+      client: { ws: { ping: 42 } },
+    });
+    const dbCheck = audit.checks.find((c) => c.name.includes('SQLite'));
+    const poolCheck = audit.checks.find((c) => c.name.includes('Worker Threads'));
+    const tiersCheck = audit.checks.find((c) => c.name.includes('7 progów'));
+    assert.equal(dbCheck?.status, 'PASS');
+    assert.equal(poolCheck?.status, 'PASS');
+    assert.equal(tiersCheck?.status, 'PASS');
+  } finally {
+    await pool.shutdown();
+    db.close();
+  }
+});
+
+test('Orders DB queries, status filters, summary stats, and slash command registry (10 commands)', () => {
+  const { TicketDatabase } = require('../src/db/database');
+  const { commandsList, commandsMap } = require('../src/commands');
+  const { formatOrderCode } = require('../src/commands/orders');
+
+  assert.equal(commandsList.length, 10);
+  assert.equal(commandsMap.has('orders'), true);
+  assert.equal(commandsMap.has('safetycheck'), true);
+  assert.equal(formatOrderCode(5), 'ORD-0005');
+
+  const db = new TicketDatabase(':memory:');
+  try {
+    const g1 = '111111111111111111';
+    const t1 = db.createTicket({
+      guildId: g1,
+      ticketNumber: db.nextTicketNumber(g1),
+      channelId: 'ch1',
+      creatorId: 'u1',
+      categoryType: 'exchange',
+      fromMethod: 'blik',
+      toMethod: 'ltc',
+      currencyCode: 'PLN',
+      amountOriginalCents: 5000,
+      amountGrosze: 5000,
+    });
+    const t2 = db.createTicket({
+      guildId: g1,
+      ticketNumber: db.nextTicketNumber(g1),
+      channelId: 'ch2',
+      creatorId: 'u2',
+      categoryType: 'exchange',
+      fromMethod: 'blik',
+      toMethod: 'sol',
+      currencyCode: 'PLN',
+      amountOriginalCents: 12000,
+      amountGrosze: 12000,
+    });
+    db.claimTicket(g1, t2.id, 'seller1');
+    db.completeTicket(g1, t2.id, 'seller1');
+
+    const queue = db.listOrders(g1, { status: 'QUEUE' });
+    assert.equal(queue.total, 1);
+    assert.equal(queue.items[0].id, t1.id);
+
+    const bySeller = db.listOrders(g1, { claimerId: 'seller1' });
+    assert.equal(bySeller.total, 1);
+    assert.equal(bySeller.items[0].id, t2.id);
+
+    const byNum = db.getOrderByNumber(g1, 2);
+    assert.equal(byNum?.id, t2.id);
+
+    const summary = db.getOrdersSummary(g1);
+    assert.equal(summary.totalOrders, 2);
+    assert.equal(summary.openCount, 1);
+    assert.equal(summary.completedCount, 1);
+    assert.equal(summary.pendingVouchCount, 1);
+    assert.equal(summary.completedVolumeGrosze, 12000);
+  } finally {
+    db.close();
+  }
 });

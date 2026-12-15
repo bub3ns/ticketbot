@@ -20,7 +20,7 @@ const {
   buildSupportRemoveUserModal,
   buildTicketPanelPayload,
   formatLegitCheckText,
-  isExchangeCompletedReason,
+  isTicketEligibleForReview,
 } = require('../services/ui');
 const {
   canCloseSupportTicket,
@@ -920,10 +920,10 @@ function createInteractionHandler(ctx) {
     if (ticket.creatorId !== interaction.user.id) {
       return safeEphemeralError(interaction, '❌ Tylko autor tego ticketa może wystawić opinię.');
     }
-    if (ticket.status !== 'CLOSED' || !isExchangeCompletedReason(ticket.closeReason)) {
+    if (!isTicketEligibleForReview(ticket)) {
       return safeEphemeralError(
         interaction,
-        '❌ Opinia jest dostępna tylko dla ticketów zamkniętych z powodem **Wymiana Zrealizowana**.'
+        '❌ Opinia jest dostępna tylko dla zrealizowanych wymian.'
       );
     }
     if (db.getReviewByTicket(parsed.guildId, parsed.ticketId)) {

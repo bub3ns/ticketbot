@@ -32,13 +32,112 @@ const DEFAULT_ROLES = Object.freeze([
 ]);
 
 const TICKET_TIER_CATEGORIES = Object.freeze([
-  { key: 'buyTier1CategoryId', name: '$ | Wymiana (0→20)' },
-  { key: 'buyTier2CategoryId', name: '$ | Wymiana (20→50)' },
-  { key: 'buyTier3CategoryId', name: '$ | Wymiana (50→100)' },
-  { key: 'buyTier4CategoryId', name: '$ | Wymiana (100→200)' },
-  { key: 'buyTier5CategoryId', name: '$ | Wymiana (200+)' },
-  { key: 'otherCategoryId', name: '❓ | Pomoc' },
+  { key: 'buyTier1CategoryId', name: '(0-20) PLN', min: 0, max: 20 },
+  { key: 'buyTier2CategoryId', name: '(20-50) PLN', min: 20, max: 50 },
+  { key: 'buyTier3CategoryId', name: '(50-100) PLN', min: 50, max: 100 },
+  { key: 'buyTier4CategoryId', name: '(100-200) PLN', min: 100, max: 200 },
+  { key: 'buyTier5CategoryId', name: '(200-500) PLN', min: 200, max: 500 },
+  { key: 'buyTier6CategoryId', name: '(500-1000) PLN', min: 500, max: 1000 },
+  { key: 'buyTier7CategoryId', name: '(1000+) PLN', min: 1000, max: Infinity },
+  { key: 'otherCategoryId', name: '❓ | Pomoc', min: null, max: null },
 ]);
+
+/**
+ * Parsuje zakres cenowy PLN z nazwy kategorii Discord, np.:
+ * - "(0-20) PLN", "(20-50) PLN", "(200-500) PLN", "(500-1000) PLN", "$ | Wymiana (0→20)" -> { min, max }
+ * - "(1000+) PLN", "$ | Wymiana (200+)", "1000+" -> { min, max: Infinity }
+ */
+function parsePriceTierCategoryName(name) {
+  const raw = String(name || '');
+  const rangeMatch = /(?:^|[^\d])(\d+)\s*(?:-|–|—|→|->)\s*(\d+)(?:\b|[^\d]|$)/.exec(raw);
+  if (rangeMatch) {
+    const min = Number.parseInt(rangeMatch[1], 10);
+    const max = Number.parseInt(rangeMatch[2], 10);
+    if (Number.isFinite(min) && Number.isFinite(max) && max > min) {
+      return { min, max };
+    }
+  }
+
+  const plusMatch = /(?:^|[^\d])(\d+)\s*\+(?:\b|[^\d]|$)/.exec(raw);
+  if (plusMatch) {
+    const min = Number.parseInt(plusMatch[1], 10);
+    if (Number.isFinite(min) && min >= 0) {
+      return { min, max: Infinity };
+    }
+  }
+
+  return null;
+}
+
+function amountMatchesPriceTier(amountPln, tier) {
+  if (!tier || typeof amountPln !== 'number' || !Number.isFinite(amountPln)) return false;
+  const safeAmount = Math.max(0, amountPln);
+  if (tier.max === Infinity) {
+    return tier.min === 0 ? safeAmount >= 0 : safeAmount > tier.min;
+  }
+  if (tier.min === 0) {
+    return safeAmount >= 0 && safeAmount <= tier.max;
+  }
+  return safeAmount > tier.min && safeAmount <= tier.max;
+}
+
+function compareSnowflakesAsc(aId, bId) {
+  try {
+    const diff = BigInt(aId) - BigInt(bId);
+    return diff < 0n ? -1 : diff > 0n ? 1 : 0;
+  } catch {
+    return String(aId).localeCompare(String(bId));
+  }
+}
+
+/**
+ * Automatycznie znajduje kategorię Discord odpowiadającą kwocie w PLN po nazwie kategorii
+ * (obsługuje zarówno "(0-20) PLN".."(1000+) PLN", jak i "$ | Wymiana (0→20)".."(200+)").
+ * Preferuje najwęższy (najbardziej konkretny) pasujący przedział.
+ */
+function findPriceTierCategoryByAmount(guild, amountPln) {
+  if (!guild?.channels?.cache) return null;
+
+  const matches = [];
+  for (const ch of guild.channels.cache.values()) {
+    if (ch.type !== ChannelType.GuildCategory) continue;
+    const tier = parsePriceTierCategoryName(ch.name);
+    if (!tier) continue;
+    if (amountMatchesPriceTier(amountPln, tier)) {
+      const span = tier.max === Infinity ? Number.POSITIVE_INFINITY : tier.max - tier.min;
+      matches.push({ channel: ch, span, min: tier.min });
+    }
+  }
+
+  if (matches.length === 0) return null;
+
+  matches.sort((a, b) => {
+    if (a.span !== b.span) return a.span - b.span;
+    if (a.min !== b.min) return b.min - a.min;
+    return compareSnowflakesAsc(a.channel.id, b.channel.id);
+  });
+  return matches[0].channel;
+}
+
+/**
+ * Znajduje istniejącą kategorię cenową o dokładnie podanym zakresie (min, max) — używane przez /setup all,
+ * aby ponownie wykorzystać np. "(0-20) PLN" zamiast tworzyć duplikat.
+ */
+function findCategoryByPriceRange(guild, min, max) {
+  if (!guild?.channels?.cache || typeof min !== 'number') return null;
+
+  const matches = [];
+  for (const ch of guild.channels.cache.values()) {
+    if (ch.type !== ChannelType.GuildCategory) continue;
+    const tier = parsePriceTierCategoryName(ch.name);
+    if (tier && tier.min === min && tier.max === max) {
+      matches.push(ch);
+    }
+  }
+  if (matches.length === 0) return null;
+  matches.sort((a, b) => compareSnowflakesAsc(a.id, b.id));
+  return matches[0];
+}
 
 function normalizeEmojiName(filename) {
   const base = path.basename(filename, path.extname(filename));
@@ -466,6 +565,14 @@ async function bootstrapFullServer({ guild, client, db, actorUser, replacePanels
       continue;
     }
 
+    if (typeof spec.min === 'number') {
+      const existingByRange = findCategoryByPriceRange(guild, spec.min, spec.max);
+      if (existingByRange) {
+        patch[spec.key] = existingByRange.id;
+        continue;
+      }
+    }
+
     const res = await ensureCategory(guild, spec.name, undefined, reason);
     patch[spec.key] = res.channel.id;
     if (res.created) channelsCreated.push(`📁 ${res.channel.name}`);
@@ -649,6 +756,9 @@ module.exports = {
   normalizeDiscordSlug,
   matchesDiscordSlug,
   findExistingChannelBySlug,
+  parsePriceTierCategoryName,
+  findPriceTierCategoryByAmount,
+  findCategoryByPriceRange,
   listIconFiles,
   uploadServerIconsFromAssets,
   bootstrapFullServer,
