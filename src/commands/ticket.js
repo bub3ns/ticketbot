@@ -133,7 +133,9 @@ module.exports = {
           ? rows
               .map(
                 (r) =>
-                  `» <@${r.userId}> — ${sanitizeUserText(r.reason || 'Brak powodu', 120)} (<t:${Math.floor(r.createdAt / 1000)}:R>)`
+                  `» <@${r.userId}> — ${sanitizeUserText(r.reason || 'Brak powodu', 120)} (<t:${Math.floor(r.createdAt / 1000)}:R>${
+                    r.expiresAt ? `, wygasa <t:${Math.floor(r.expiresAt / 1000)}:R>` : ', stała'
+                  })`
               )
               .join('\n')
           : 'Czarna lista jest pusta.';

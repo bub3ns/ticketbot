@@ -129,6 +129,7 @@ class TicketDatabase {
         reason TEXT,
         added_by TEXT NOT NULL,
         created_at INTEGER NOT NULL,
+        expires_at INTEGER,
         PRIMARY KEY (guild_id, user_id)
       );
 
@@ -176,11 +177,13 @@ class TicketDatabase {
         channel_id TEXT NOT NULL UNIQUE,
         main_message_id TEXT,
         creator_id TEXT NOT NULL,
+        issue_type TEXT,
         subject TEXT NOT NULL,
         details TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'OPEN',
         claimed_by TEXT,
         claimed_at INTEGER,
+        escalated_at INTEGER,
         closed_by TEXT,
         closed_at INTEGER,
         close_reason TEXT,
@@ -258,6 +261,21 @@ class TicketDatabase {
     }
     if (!ticketColNames.has('amount_original_cents')) {
       this.db.exec('ALTER TABLE tickets ADD COLUMN amount_original_cents INTEGER');
+    }
+
+    const supportCols = this.db.prepare('PRAGMA table_info(support_tickets)').all();
+    const supportColNames = new Set(supportCols.map((c) => c.name));
+    if (!supportColNames.has('issue_type')) {
+      this.db.exec('ALTER TABLE support_tickets ADD COLUMN issue_type TEXT');
+    }
+    if (!supportColNames.has('escalated_at')) {
+      this.db.exec('ALTER TABLE support_tickets ADD COLUMN escalated_at INTEGER');
+    }
+
+    const blacklistCols = this.db.prepare('PRAGMA table_info(ticket_blacklist)').all();
+    const blacklistColNames = new Set(blacklistCols.map((c) => c.name));
+    if (!blacklistColNames.has('expires_at')) {
+      this.db.exec('ALTER TABLE ticket_blacklist ADD COLUMN expires_at INTEGER');
     }
     if (!ticketColNames.has('vouch_sent')) {
       this.db.exec('ALTER TABLE tickets ADD COLUMN vouch_sent INTEGER NOT NULL DEFAULT 0');
@@ -405,21 +423,29 @@ class TicketDatabase {
         LIMIT 10
       `),
       getBlacklistEntry: this.db.prepare(`
-        SELECT user_id, reason, added_by, created_at
+        SELECT user_id, reason, added_by, created_at, expires_at
         FROM ticket_blacklist
         WHERE guild_id = ? AND user_id = ?
       `),
       upsertBlacklist: this.db.prepare(`
-        INSERT INTO ticket_blacklist (guild_id, user_id, reason, added_by, created_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO ticket_blacklist (guild_id, user_id, reason, added_by, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(guild_id, user_id)
-        DO UPDATE SET reason = excluded.reason, added_by = excluded.added_by, created_at = excluded.created_at
+        DO UPDATE SET
+          reason = excluded.reason,
+          added_by = excluded.added_by,
+          created_at = excluded.created_at,
+          expires_at = excluded.expires_at
       `),
       deleteBlacklist: this.db.prepare(`
         DELETE FROM ticket_blacklist WHERE guild_id = ? AND user_id = ?
       `),
+      pruneExpiredBlacklist: this.db.prepare(`
+        DELETE FROM ticket_blacklist
+        WHERE guild_id = ? AND expires_at IS NOT NULL AND expires_at <= ?
+      `),
       listBlacklist: this.db.prepare(`
-        SELECT user_id, reason, added_by, created_at
+        SELECT user_id, reason, added_by, created_at, expires_at
         FROM ticket_blacklist
         WHERE guild_id = ?
         ORDER BY created_at DESC
@@ -479,8 +505,8 @@ class TicketDatabase {
       insertSupportTicket: this.db.prepare(`
         INSERT INTO support_tickets (
           guild_id, ticket_number, channel_id, main_message_id, creator_id,
-          subject, details, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+          issue_type, subject, details, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
       `),
       getSupportTicketByChannel: this.db.prepare(`
         SELECT * FROM support_tickets WHERE guild_id = ? AND channel_id = ?
@@ -502,6 +528,11 @@ class TicketDatabase {
         UPDATE support_tickets
         SET status = 'OPEN', claimed_by = NULL, claimed_at = NULL, updated_at = ?
         WHERE guild_id = ? AND id = ? AND status = 'CLAIMED'
+      `),
+      escalateSupportTicket: this.db.prepare(`
+        UPDATE support_tickets
+        SET status = 'OPEN', claimed_by = NULL, claimed_at = NULL, escalated_at = ?, updated_at = ?
+        WHERE guild_id = ? AND id = ? AND status != 'CLOSED'
       `),
       closeSupportTicket: this.db.prepare(`
         UPDATE support_tickets
@@ -589,11 +620,13 @@ class TicketDatabase {
       mainMessageId: row.main_message_id,
       creatorId: row.creator_id,
       categoryType: 'support',
+      issueType: row.issue_type || null,
       subject: row.subject,
       details: row.details,
       status: row.status,
       claimedBy: row.claimed_by,
       claimedAt: row.claimed_at,
+      escalatedAt: row.escalated_at || null,
       closedBy: row.closed_by,
       closedAt: row.closed_at,
       closeReason: row.close_reason,
@@ -868,16 +901,30 @@ class TicketDatabase {
   getBlacklistEntry(guildId, userId) {
     const row = this.stmts.getBlacklistEntry.get(guildId, userId);
     if (!row) return null;
+    if (typeof row.expires_at === 'number' && row.expires_at <= Date.now()) {
+      this.stmts.deleteBlacklist.run(guildId, userId);
+      return null;
+    }
     return {
       userId: row.user_id,
       reason: row.reason,
       addedBy: row.added_by,
       createdAt: row.created_at,
+      expiresAt: typeof row.expires_at === 'number' ? row.expires_at : null,
     };
   }
 
-  addBlacklist(guildId, userId, reason, addedBy) {
-    this.stmts.upsertBlacklist.run(guildId, userId, reason || null, addedBy, Date.now());
+  addBlacklist(guildId, userId, reason, addedBy, { expiresAt = null } = {}) {
+    const normalizedExpires =
+      typeof expiresAt === 'number' && Number.isFinite(expiresAt) ? Math.floor(expiresAt) : null;
+    this.stmts.upsertBlacklist.run(
+      guildId,
+      userId,
+      reason || null,
+      addedBy,
+      Date.now(),
+      normalizedExpires
+    );
   }
 
   removeBlacklist(guildId, userId) {
@@ -886,11 +933,13 @@ class TicketDatabase {
   }
 
   listBlacklist(guildId) {
+    this.stmts.pruneExpiredBlacklist.run(guildId, Date.now());
     return this.stmts.listBlacklist.all(guildId).map((r) => ({
       userId: r.user_id,
       reason: r.reason,
       addedBy: r.added_by,
       createdAt: r.created_at,
+      expiresAt: typeof r.expires_at === 'number' ? r.expires_at : null,
     }));
   }
 
@@ -1014,6 +1063,7 @@ class TicketDatabase {
       data.channelId,
       data.mainMessageId || null,
       data.creatorId,
+      data.issueType || null,
       data.subject,
       data.details,
       now,
@@ -1042,6 +1092,12 @@ class TicketDatabase {
 
   unclaimSupportTicket(guildId, ticketId) {
     const res = this.stmts.unclaimSupportTicket.run(Date.now(), guildId, ticketId);
+    return res.changes > 0;
+  }
+
+  escalateSupportTicket(guildId, ticketId) {
+    const now = Date.now();
+    const res = this.stmts.escalateSupportTicket.run(now, now, guildId, ticketId);
     return res.changes > 0;
   }
 

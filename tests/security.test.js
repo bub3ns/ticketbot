@@ -436,14 +436,14 @@ test('feeConfig atomic writers (updateFeePair, removeFeePair, updateFeeLimits) w
   }
 });
 
-test('serverSetup listIconFiles discovers all 23 icons in src/assets and normalizes succes -> success', () => {
+test('serverSetup listIconFiles discovers all 46 icons in src/assets and normalizes succes -> success', () => {
   const { listIconFiles, normalizeEmojiName } = require('../src/services/serverSetup');
   assert.equal(normalizeEmojiName('succes.png'), 'success');
   assert.equal(normalizeEmojiName('ZEN.png'), 'ZEN');
   assert.equal(normalizeEmojiName('litecoin.png'), 'litecoin');
 
   const icons = listIconFiles();
-  assert.equal(icons.length, 28);
+  assert.equal(icons.length, 46);
   assert.equal(icons.some((i) => i.emojiName === 'success'), true);
   assert.equal(icons.some((i) => i.emojiName === 'user'), true);
   assert.equal(icons.some((i) => i.emojiName === 'exchanger'), true);
@@ -453,6 +453,24 @@ test('serverSetup listIconFiles discovers all 23 icons in src/assets and normali
   assert.equal(icons.some((i) => i.emojiName === 'blik'), true);
   assert.equal(icons.some((i) => i.emojiName === 'ZEN'), true);
   assert.equal(icons.some((i) => i.emojiName === 'litecoin'), true);
+  assert.equal(icons.some((i) => i.emojiName === '20zl'), true);
+  assert.equal(icons.some((i) => i.emojiName === '50zl'), true);
+  assert.equal(icons.some((i) => i.emojiName === '100zl'), true);
+  assert.equal(icons.some((i) => i.emojiName === '200zl'), true);
+  assert.equal(icons.some((i) => i.emojiName === '500zl'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'sup_reporter'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'sup_topic'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'sup_details'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'sup_status'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'sup_status_loading'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'sup_category'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'sup_bell'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'sup_claim'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'sup_add_user'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'sup_remove_user'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'sup_escalate'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'sup_close'), true);
+  assert.equal(icons.some((i) => i.emojiName === 'sup_blacklist'), true);
 });
 
 test('Ticket channel naming uses <ZMetoda>-<NaMetoda>-<kwota>-<id> and LTC validator + role picker work accurately', () => {
@@ -1573,4 +1591,274 @@ test('Dedicated SupportTicketService is fully isolated from Exchange tickets (DB
   } finally {
     db.close();
   }
+});
+
+test('Support ticket upgrades: dynamic claim/unclaim menu, issue_type modal, remove user, escalate, close+blacklist, custom icons, 1-ticket limit', async () => {
+  const { TicketDatabase } = require('../src/db/database');
+  const { SupportTicketService } = require('../src/services/supportTicketService');
+  const {
+    buildSupportCreateModal,
+    buildSupportSummaryComponents,
+    buildSupportRemoveUserModal,
+    buildSupportCloseBlacklistModal,
+  } = require('../src/services/ui');
+  const { KeyedLock } = require('../src/security/rateLimit');
+
+  const db = new TicketDatabase(':memory:');
+  try {
+    const cfg = db.updateGuildConfig('g2', {
+      supportRoleId: '6001',
+      sellerRoleId: '5001',
+      adminRoleId: '9001',
+      maxOpenTickets: 3, // Exchange limit is 3, support must still enforce 1!
+    });
+
+    const mkMember = (id, roleIds = [], isAdminPerm = false) => ({
+      id,
+      user: { id, bot: false, tag: `User#${id}` },
+      guild: { id: 'g2', ownerId: 'owner1' },
+      permissions: { has: () => isAdminPerm },
+      roles: { cache: new Map(roleIds.map((r) => [r, { id: r, name: r, managed: false }])) },
+    });
+
+    const moderator = mkMember('mod1', ['6001'], false);
+    const sellerOnly = mkMember('sel1', ['5001'], false);
+    const admin = mkMember('adm1', ['9001'], true);
+    const guest = mkMember('gst1', [], false);
+
+    // 1. Modal has issue_type select menu + subject + details
+    const createModalJson = JSON.stringify(buildSupportCreateModal().toJSON());
+    assert.ok(createModalJson.includes('issue_type'));
+    assert.ok(createModalJson.includes('exchange_issue'));
+    assert.ok(createModalJson.includes('user_report'));
+    assert.ok(JSON.stringify(buildSupportRemoveUserModal(7).toJSON()).includes('support:modal_remove_user:7'));
+    assert.ok(JSON.stringify(buildSupportCloseBlacklistModal(7).toJSON()).includes('support:modal_close_blacklist:7'));
+
+    // 2. Dynamic menu hides 'unclaim' before claim, hides 'claim' after claim, uses custom sup_* icons
+    const emojiGuild = {
+      emojis: {
+        cache: new Map([
+          ['1', { id: '1', name: 'sup_reporter', animated: false }],
+          ['2', { id: '2', name: 'sup_topic', animated: false }],
+          ['3', { id: '3', name: 'sup_details', animated: false }],
+          ['4', { id: '4', name: 'sup_status', animated: false }],
+          ['11', { id: '11', name: 'sup_status_loading', animated: true }],
+          ['5', { id: '5', name: 'sup_category', animated: false }],
+          ['6', { id: '6', name: 'sup_bell', animated: false }],
+          ['7', { id: '7', name: 'sup_remove_user', animated: false }],
+          ['8', { id: '8', name: 'sup_escalate', animated: false }],
+          ['9', { id: '9', name: 'sup_close', animated: false }],
+          ['10', { id: '10', name: 'sup_blacklist', animated: false }],
+        ]),
+      },
+    };
+
+    const openTicket = db.createSupportTicket({
+      guildId: 'g2',
+      ticketNumber: 1,
+      channelId: 'ch_s1',
+      creatorId: 'usr1',
+      issueType: 'user_report',
+      subject: 'Skarga',
+      details: 'Opis zgłoszenia testowego',
+    });
+
+    const openJson = JSON.stringify(buildSupportSummaryComponents(openTicket, { guild: emojiGuild })[0].toJSON());
+    assert.ok(openJson.includes('<:sup_reporter:1>'));
+    assert.ok(openJson.includes('<:sup_topic:2>'));
+    assert.ok(openJson.includes('<:sup_details:3>'));
+    assert.ok(openJson.includes('<a:sup_status_loading:11>'));
+    assert.equal(openJson.includes('<:sup_status:4>'), false);
+    assert.ok(openJson.includes('<:sup_category:5>'));
+    assert.ok(openJson.includes('Zgłoszenie użytkownika / realizatora'));
+    assert.ok(openJson.includes('"value":"claim"'));
+    assert.equal(openJson.includes('"value":"unclaim"'), false);
+    assert.ok(openJson.includes('"value":"remove_user"'));
+    assert.ok(openJson.includes('"value":"escalate"'));
+    assert.ok(openJson.includes('"value":"close_blacklist"'));
+
+    // After claiming: 'claim' MUST disappear, 'unclaim' MUST appear, status switches from animated spinner to green sup_status!
+    db.claimSupportTicket('g2', openTicket.id, 'mod1');
+    const claimedTicket = db.getSupportTicketById('g2', openTicket.id);
+    const claimedJson = JSON.stringify(buildSupportSummaryComponents(claimedTicket, { guild: emojiGuild })[0].toJSON());
+    assert.equal(claimedJson.includes('"value":"claim"'), false);
+    assert.ok(claimedJson.includes('"value":"unclaim"'));
+    assert.ok(claimedJson.includes('<:sup_status:4>'));
+    assert.equal(claimedJson.includes('<a:sup_status_loading:11>'), false);
+
+    // 3. Support service enforces 1 open support ticket per user even when maxOpenTickets=3
+    const deletedOverwrites = [];
+    const mockGuild = {
+      id: 'g2',
+      name: 'Test',
+      ownerId: 'owner1',
+      members: {
+        me: { permissions: { has: () => true } },
+        fetch: async (id) => {
+          if (id === 'adm1') return admin;
+          if (id === 'gst1') return guest;
+          if (id === 'usr1') return mkMember('usr1', [], false);
+          return null;
+        },
+      },
+      roles: {
+        everyone: { id: 'g2' },
+        cache: new Map([
+          ['g2', { id: 'g2', name: '@everyone', managed: false }],
+          ['6001', { id: '6001', name: 'Moderator', managed: false }],
+          ['5001', { id: '5001', name: 'Realizator', managed: false }],
+          ['9001', { id: '9001', name: 'Admin', managed: false }],
+        ]),
+      },
+      emojis: emojiGuild.emojis,
+      channels: { cache: new Map(), fetch: async () => null },
+    };
+
+    const fakeChannel = {
+      id: 'ch_s1',
+      guild: mockGuild,
+      isTextBased: () => true,
+      permissionOverwrites: {
+        edit: async () => {},
+        delete: async (id) => deletedOverwrites.push(id),
+      },
+      send: async () => ({ id: 'm1' }),
+      messages: { fetch: async () => new Map() },
+      delete: async () => {},
+    };
+
+    const svc = new SupportTicketService({
+      client: { user: { id: 'bot1' }, users: { fetch: async () => null } },
+      db,
+      logger: { warn: () => {}, error: () => {}, info: () => {} },
+      locks: new KeyedLock(),
+    });
+
+    const secondAttempt = await svc.createSupportTicketFromModal({
+      guild: mockGuild,
+      user: { id: 'usr1', tag: 'Usr#1' },
+      fields: {
+        getStringSelectValues: () => ['general_question'],
+        getTextInputValue: (k) => (k === 'subject' ? 'Drugi ticket' : 'Szczegoly drugiego ticketa'),
+      },
+    });
+    assert.equal(secondAttempt.ok, false);
+    assert.ok(secondAttempt.error.includes('1/1'));
+
+    // 4. Remove user blocks creator/claimer/admin, succeeds for added guest
+    const remCreator = await svc.handleSupportRemoveUser(
+      { user: { id: 'mod1' }, member: moderator, guild: mockGuild, channel: fakeChannel },
+      claimedTicket,
+      cfg,
+      { id: 'usr1', bot: false }
+    );
+    assert.equal(remCreator.ok, false);
+
+    const remAdmin = await svc.handleSupportRemoveUser(
+      { user: { id: 'mod1' }, member: moderator, guild: mockGuild, channel: fakeChannel },
+      claimedTicket,
+      cfg,
+      { id: 'adm1', bot: false }
+    );
+    assert.equal(remAdmin.ok, false);
+
+    const remGuest = await svc.handleSupportRemoveUser(
+      { user: { id: 'mod1' }, member: moderator, guild: mockGuild, channel: fakeChannel },
+      claimedTicket,
+      cfg,
+      { id: 'gst1', bot: false }
+    );
+    assert.equal(remGuest.ok, true);
+    assert.ok(deletedOverwrites.includes('gst1'));
+
+    // 5. Escalate clears claimer, sets escalatedAt, and brings back 'claim' option for Admin
+    const escRes = await svc.handleSupportEscalate(
+      { user: { id: 'mod1' }, member: moderator, guild: mockGuild, channel: fakeChannel },
+      claimedTicket,
+      cfg
+    );
+    assert.equal(escRes.ok, true);
+    const escalated = db.getSupportTicketById('g2', openTicket.id);
+    assert.equal(escalated.claimedBy, null);
+    assert.ok(escalated.escalatedAt > 0);
+    const escalatedJson = JSON.stringify(buildSupportSummaryComponents(escalated, { guild: emojiGuild })[0].toJSON());
+    assert.ok(escalatedJson.includes('Przekazany do Administracji'));
+    assert.ok(escalatedJson.includes('"value":"claim"'));
+
+    // 6. Close + Blacklist blocks seller-only, succeeds for Moderator and blacklists creator
+    const blDenied = await svc.handleSupportCloseAndBlacklist(
+      { user: { id: 'sel1', tag: 'Sel#1' }, member: sellerOnly, guild: mockGuild, channel: fakeChannel },
+      escalated,
+      cfg,
+      'Troll'
+    );
+    assert.equal(blDenied.ok, false);
+
+    const blOk = await svc.handleSupportCloseAndBlacklist(
+      { user: { id: 'mod1', tag: 'Mod#1' }, member: moderator, guild: mockGuild, channel: fakeChannel },
+      escalated,
+      cfg,
+      'Troll-ticket'
+    );
+    assert.equal(blOk.ok, true);
+    assert.equal(db.getSupportTicketById('g2', openTicket.id).status, 'CLOSED');
+    const blEntry = db.getBlacklistEntry('g2', 'usr1');
+    assert.ok(blEntry);
+    assert.equal(blEntry.reason, 'Troll-ticket');
+    assert.equal(typeof blEntry.expiresAt, 'number');
+    const remainingMs = blEntry.expiresAt - Date.now();
+    assert.ok(remainingMs > 9 * 60 * 1000 && remainingMs <= 10 * 60 * 1000 + 2000);
+
+    // Expired blacklist entry auto-clears and returns null
+    db.addBlacklist('g2', 'usr_exp', 'Stara blokada', 'mod1', { expiresAt: Date.now() - 1000 });
+    assert.equal(db.getBlacklistEntry('g2', 'usr_exp'), null);
+    assert.equal(db.listBlacklist('g2').some((r) => r.userId === 'usr_exp'), false);
+  } finally {
+    db.close();
+  }
+});
+
+test('EphemeralReplyTracker deletes panel confirmation immediately on ticket close and auto-cleans before token expiry', async () => {
+  const { EphemeralReplyTracker } = require('../src/services/ephemeralTracker');
+  const tracker = new EphemeralReplyTracker({ autoCleanupMs: 50 });
+
+  let deletedCount = 0;
+  tracker.track('support:10', {
+    deleteReply: async () => {
+      deletedCount += 1;
+    },
+  });
+
+  const ok = await tracker.dismiss('support:10');
+  assert.equal(ok, true);
+  assert.equal(deletedCount, 1);
+
+  // Second dismiss is a safe no-op
+  assert.equal(await tracker.dismiss('support:10'), false);
+
+  // Fallback to editReply if deleteReply fails with non-expiry error
+  let editedPayload = null;
+  tracker.track('support:11', {
+    deleteReply: async () => {
+      throw new Error('Cannot delete');
+    },
+    editReply: async (payload) => {
+      editedPayload = payload;
+    },
+  });
+  const okFallback = await tracker.dismiss('support:11');
+  assert.equal(okFallback, true);
+  assert.ok(editedPayload?.content?.includes('zamknięty'));
+
+  // Auto-cleanup timer fires automatically
+  let autoDeleted = 0;
+  tracker.track('exchange:20', {
+    deleteReply: async () => {
+      autoDeleted += 1;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(autoDeleted, 1);
+
+  tracker.clearAll();
 });

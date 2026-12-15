@@ -15,13 +15,18 @@ const {
   buildLegitCheckModal,
   buildReviewModal,
   buildSupportAddUserModal,
+  buildSupportCloseBlacklistModal,
   buildSupportCloseReasonModal,
+  buildSupportRemoveUserModal,
+  buildTicketPanelPayload,
   formatLegitCheckText,
   isExchangeCompletedReason,
 } = require('../services/ui');
 const {
   canCloseSupportTicket,
   canCloseTicket,
+  isAdmin,
+  isModerator,
   isSeller,
   isSupportStaff,
 } = require('../security/permissions');
@@ -80,7 +85,22 @@ function resolveVerifiedSupportTicket(interaction, rawTicketId, db) {
 }
 
 function createInteractionHandler(ctx) {
-  const { db, logger, rateLimiter, raffleManager, ticketService, supportTicketService } = ctx;
+  const { db, logger, rateLimiter, raffleManager, ticketService, supportTicketService, ephemeralTracker } = ctx;
+
+  async function resetTicketPanelSelect(message, guildId, guild) {
+    if (!message || typeof message.edit !== 'function' || !guildId) return;
+    try {
+      const guildConfig = db.getOrCreateGuildConfig(guildId);
+      const payload = buildTicketPanelPayload(guildConfig, guild);
+      await message.edit({
+        ...payload,
+        attachments: [],
+        allowedMentions: safeAllowedMentions(),
+      });
+    } catch {
+      // Ignoruj ewentualny brak uprawnień lub usuniętą wiadomość panelu
+    }
+  }
 
   return async function handleInteraction(interaction) {
     const globalLimit = rateLimiter.consume(`global:${interaction.user.id}`, 12, 10_000);
@@ -184,18 +204,23 @@ function createInteractionHandler(ctx) {
 
       const bl = db.getBlacklistEntry(interaction.guildId, interaction.user.id);
       if (bl) {
-        return safeEphemeralError(
+        const expiresLine = bl.expiresAt ? `\n**Wygasa:** <t:${Math.floor(bl.expiresAt / 1000)}:R>` : '';
+        await safeEphemeralError(
           interaction,
-          `🚫 Nie możesz otwierać ticketów (jesteś na czarnej liście).\n**Powód:** ${bl.reason || 'Brak podanego powodu'}`
+          `🚫 Nie możesz otwierać ticketów (jesteś na czarnej liście).\n**Powód:** ${bl.reason || 'Brak podanego powodu'}${expiresLine}`
         );
+        resetTicketPanelSelect(interaction.message, interaction.guildId, interaction.guild).catch(() => {});
+        return undefined;
       }
 
       const createRate = rateLimiter.consume(`open_modal:${interaction.guildId}:${interaction.user.id}`, 5, 60_000);
       if (!createRate.allowed) {
-        return safeEphemeralError(
+        await safeEphemeralError(
           interaction,
           `⏳ Poczekaj **${Math.ceil(createRate.retryAfterMs / 1000)}s** przed otwarciem kolejnego formularza.`
         );
+        resetTicketPanelSelect(interaction.message, interaction.guildId, interaction.guild).catch(() => {});
+        return undefined;
       }
 
       const modal = buildCategoryModal(categoryId, interaction.guild);
@@ -204,6 +229,8 @@ function createInteractionHandler(ctx) {
       }
 
       await interaction.showModal(modal);
+      // Zresetuj pasek wyboru na panelu #stwórz-ticket z powrotem na "Nie wybrano żadnej opcji."
+      resetTicketPanelSelect(interaction.message, interaction.guildId, interaction.guild).catch(() => {});
       return undefined;
     }
 
@@ -261,6 +288,24 @@ function createInteractionHandler(ctx) {
         return undefined;
       }
 
+      if (action === 'remove_user') {
+        if (supportTicket.status === 'CLOSED') {
+          return safeEphemeralError(interaction, '❌ Ten ticket pomocy jest już zamknięty.');
+        }
+        await interaction.showModal(buildSupportRemoveUserModal(supportTicket.id));
+        return undefined;
+      }
+
+      if (action === 'escalate') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const result = await supportTicketService.handleSupportEscalate(interaction, supportTicket, guildConfig);
+        return interaction.editReply({
+          content: result.ok
+            ? '✅ Ticket pomocy został przekazany do Administracji.'
+            : `❌ ${result.error}`,
+        });
+      }
+
       if (action === 'close') {
         if (supportTicket.status === 'CLOSED') {
           return safeEphemeralError(interaction, '❌ Ten ticket pomocy jest już zamknięty.');
@@ -272,6 +317,26 @@ function createInteractionHandler(ctx) {
           );
         }
         await interaction.showModal(buildSupportCloseReasonModal(supportTicket.id));
+        return undefined;
+      }
+
+      if (action === 'close_blacklist') {
+        if (supportTicket.status === 'CLOSED') {
+          return safeEphemeralError(interaction, '❌ Ten ticket pomocy jest już zamknięty.');
+        }
+        if (!isAdmin(interaction.member, guildConfig) && !isModerator(interaction.member, guildConfig)) {
+          return safeEphemeralError(
+            interaction,
+            '❌ Tylko **Moderator** lub **Administrator** może zamknąć ticket z dodaniem na czarną listę.'
+          );
+        }
+        if (!canCloseSupportTicket(interaction.member, supportTicket, guildConfig)) {
+          return safeEphemeralError(
+            interaction,
+            '❌ Tylko przejmujący **Moderator** lub **Administrator** może zamknąć ten ticket pomocy.'
+          );
+        }
+        await interaction.showModal(buildSupportCloseBlacklistModal(supportTicket.id));
         return undefined;
       }
 
@@ -608,15 +673,30 @@ function createInteractionHandler(ctx) {
         );
       }
 
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const fromPanelMessage = typeof interaction.isFromMessage === 'function' && interaction.isFromMessage();
+      if (fromPanelMessage) {
+        await interaction.deferUpdate();
+      } else {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      }
       const result = await supportTicketService.createSupportTicketFromModal(interaction);
       if (!result.ok) {
+        if (fromPanelMessage) {
+          await resetTicketPanelSelect(interaction.message, interaction.guildId, interaction.guild);
+          return interaction.followUp({
+            content: `❌ ${result.error}`,
+            flags: MessageFlags.Ephemeral,
+          });
+        }
         return interaction.editReply({ content: `❌ ${result.error}` });
       }
 
-      return interaction.editReply({
-        content: `✅ Twój ticket pomocy został utworzony: <#${result.channel.id}>`,
-      });
+      if (fromPanelMessage) {
+        await resetTicketPanelSelect(interaction.message, interaction.guildId, interaction.guild);
+      } else {
+        await interaction.deleteReply().catch(() => {});
+      }
+      return undefined;
     }
 
     // B0b) Dodanie osoby do ticketa pomocy
@@ -644,6 +724,31 @@ function createInteractionHandler(ctx) {
       });
     }
 
+    // B0b2) Usunięcie osoby z ticketa pomocy
+    if (customId.startsWith('support:modal_remove_user:')) {
+      const rawTicketId = customId.slice('support:modal_remove_user:'.length);
+      const supportTicket = resolveVerifiedSupportTicket(interaction, rawTicketId, db);
+      if (!supportTicket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono ticketa pomocy dla tego kanału.');
+      }
+
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      if (!isSupportStaff(interaction.member, guildConfig)) {
+        return safeEphemeralError(
+          interaction,
+          '❌ Tylko **Moderator**, **Realizator** lub **Administracja** mogą usuwać osoby z ticketa pomocy.'
+        );
+      }
+
+      const selectedUsers = interaction.fields.getSelectedUsers('target_user');
+      const targetUser = selectedUsers?.first();
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await supportTicketService.handleSupportRemoveUser(interaction, supportTicket, guildConfig, targetUser);
+      return interaction.editReply({
+        content: result.ok ? `✅ Usunięto <@${targetUser.id}> z ticketa pomocy.` : `❌ ${result.error}`,
+      });
+    }
+
     // B0c) Zamknięcie ticketa pomocy z podaniem powodu
     if (customId.startsWith('support:modal_close:')) {
       const rawTicketId = customId.slice('support:modal_close:'.length);
@@ -658,6 +763,30 @@ function createInteractionHandler(ctx) {
       const result = await supportTicketService.handleSupportClose(interaction, supportTicket, guildConfig, reason);
       return interaction.editReply({
         content: result.ok ? '✅ Ticket pomocy został zamknięty. Kanał zniknie za kilka sekund.' : `❌ ${result.error}`,
+      });
+    }
+
+    // B0d) Zamknięcie troll-ticketa pomocy + dodanie autora na czarną listę
+    if (customId.startsWith('support:modal_close_blacklist:')) {
+      const rawTicketId = customId.slice('support:modal_close_blacklist:'.length);
+      const supportTicket = resolveVerifiedSupportTicket(interaction, rawTicketId, db);
+      if (!supportTicket) {
+        return safeEphemeralError(interaction, '❌ Nie znaleziono ticketa pomocy dla tego kanału.');
+      }
+
+      const guildConfig = db.getOrCreateGuildConfig(interaction.guildId);
+      const reason = interaction.fields.getTextInputValue('reason') || '';
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const result = await supportTicketService.handleSupportCloseAndBlacklist(
+        interaction,
+        supportTicket,
+        guildConfig,
+        reason
+      );
+      return interaction.editReply({
+        content: result.ok
+          ? `🚫 Autor <@${supportTicket.creatorId}> został dodany na czarną listę na **10 minut**${result.expiresAt ? ` (wygasa <t:${Math.floor(result.expiresAt / 1000)}:R>)` : ''}, a ticket pomocy został zamknięty.`
+          : `❌ ${result.error}`,
       });
     }
 
@@ -676,15 +805,30 @@ function createInteractionHandler(ctx) {
         );
       }
 
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const fromPanelMessage = typeof interaction.isFromMessage === 'function' && interaction.isFromMessage();
+      if (fromPanelMessage) {
+        await interaction.deferUpdate();
+      } else {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      }
       const result = await ticketService.createTicketFromModal(interaction, categoryId);
       if (!result.ok) {
+        if (fromPanelMessage) {
+          await resetTicketPanelSelect(interaction.message, interaction.guildId, interaction.guild);
+          return interaction.followUp({
+            content: `❌ ${result.error}`,
+            flags: MessageFlags.Ephemeral,
+          });
+        }
         return interaction.editReply({ content: `❌ ${result.error}` });
       }
 
-      return interaction.editReply({
-        content: `✅ Twój ticket został utworzony: <#${result.channel.id}>`,
-      });
+      if (fromPanelMessage) {
+        await resetTicketPanelSelect(interaction.message, interaction.guildId, interaction.guild);
+      } else {
+        await interaction.deleteReply().catch(() => {});
+      }
+      return undefined;
     }
 
     // C) Zablokowany stary modal edycji ustawień ticketa

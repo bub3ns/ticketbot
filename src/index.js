@@ -21,6 +21,7 @@ const { LegitCheckCounter } = require('./services/legitCounter');
 const { ReviewsCounter } = require('./services/reviewsCounter');
 const { TicketService } = require('./services/ticketService');
 const { SupportTicketService } = require('./services/supportTicketService');
+const { EphemeralReplyTracker } = require('./services/ephemeralTracker');
 const { DEFAULT_AVATAR_PATH, DEFAULT_BANNER_PATH } = require('./services/ui');
 const { createInteractionHandler } = require('./handlers/interactionHandler');
 const { deployCommands } = require('./deploy-commands');
@@ -99,6 +100,7 @@ async function main() {
 
   const rateLimiter = new RateLimiter({ maxBuckets: 10_000 });
   const locks = new KeyedLock();
+  const ephemeralTracker = new EphemeralReplyTracker({ logger });
   const legitCounter = new LegitCheckCounter({ db, logger });
   const reviewsCounter = new ReviewsCounter({ db, logger });
 
@@ -137,6 +139,7 @@ async function main() {
       raffleManager,
       legitCounter,
       reviewsCounter,
+      ephemeralTracker,
     });
 
     const supportTicketService = new SupportTicketService({
@@ -144,6 +147,7 @@ async function main() {
       db,
       logger,
       locks,
+      ephemeralTracker,
     });
 
     legitCounter.onCountSynced = (channel, count) =>
@@ -160,6 +164,7 @@ async function main() {
       supportTicketService,
       legitCounter,
       reviewsCounter,
+      ephemeralTracker,
     });
 
     client.once(Events.ClientReady, async (readyClient) => {
@@ -249,11 +254,13 @@ async function main() {
         if (ticket && ticket.status !== 'CLOSED') {
           raffleManager.cancelRaffle(ticket.id);
           db.closeTicket(channel.guildId, ticket.id, 'manual-delete', 'Kanał został usunięty ręcznie');
+          ephemeralTracker.dismiss(`exchange:${ticket.id}`).catch(() => {});
           logger.info(`Ticket #${ticket.ticketNumber} oznaczony jako CLOSED (kanał usunięty ręcznie).`);
         }
         const supportTicket = db.getSupportTicketByChannel(channel.guildId, channel.id);
         if (supportTicket && supportTicket.status !== 'CLOSED') {
           db.closeSupportTicket(channel.guildId, supportTicket.id, 'manual-delete', 'Kanał został usunięty ręcznie');
+          ephemeralTracker.dismiss(`support:${supportTicket.id}`).catch(() => {});
           logger.info(`Ticket pomocy #${supportTicket.ticketNumber} oznaczony jako CLOSED (kanał usunięty ręcznie).`);
         }
       } catch (err) {

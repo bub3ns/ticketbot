@@ -52,7 +52,7 @@ const { matchesGeneralLegitCheckFormat } = require('./legitCounter');
 const { findExistingChannelBySlug } = require('./serverSetup');
 
 class TicketService {
-  constructor({ client, db, logger, locks, raffleManager, legitCounter = null, reviewsCounter = null }) {
+  constructor({ client, db, logger, locks, raffleManager, legitCounter = null, reviewsCounter = null, ephemeralTracker = null }) {
     this.client = client;
     this.db = db;
     this.logger = logger;
@@ -60,6 +60,7 @@ class TicketService {
     this.raffleManager = raffleManager;
     this.legitCounter = legitCounter;
     this.reviewsCounter = reviewsCounter;
+    this.ephemeralTracker = ephemeralTracker;
     this.stickyRefreshPending = new Map();
   }
 
@@ -314,9 +315,10 @@ class TicketService {
 
     const bl = this.db.getBlacklistEntry(guild.id, user.id);
     if (bl) {
+      const expiresLine = bl.expiresAt ? `\n**Wygasa:** <t:${Math.floor(bl.expiresAt / 1000)}:R>` : '';
       return {
         ok: false,
-        error: `Nie możesz otwierać ticketów (jesteś na czarnej liście).\n**Powód:** ${sanitizeUserText(bl.reason || 'Brak powodu', 200)}`,
+        error: `Nie możesz otwierać ticketów (jesteś na czarnej liście).\n**Powód:** ${sanitizeUserText(bl.reason || 'Brak powodu', 200)}${expiresLine}`,
       };
     }
 
@@ -984,6 +986,8 @@ class TicketService {
       const closed = this.db.closeTicket(ticket.guildId, ticket.id, actorUser?.id || 'system', reason);
       if (!closed) return { ok: false };
 
+      await this.ephemeralTracker?.dismiss(`exchange:${ticket.id}`);
+
       await this.revokeLegitCheckWriteAccessIfDone(guild, guildConfig, fresh.creatorId);
 
       this.db.logAudit(ticket.guildId, ticket.id, actorUser?.id || 'system', 'TICKET_AUTO_CLOSED_VOUCH', {
@@ -1595,6 +1599,8 @@ class TicketService {
       if (!closed) {
         return { ok: false, error: 'Ticket został już zamknięty.' };
       }
+
+      await this.ephemeralTracker?.dismiss(`exchange:${ticket.id}`);
 
       await this.revokeLegitCheckWriteAccessIfDone(interaction.guild, guildConfig, ticket.creatorId);
 

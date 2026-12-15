@@ -48,6 +48,42 @@ const {
 const DEFAULT_BANNER_PATH = path.resolve(__dirname, '..', '..', 'assets', 'ticket-banner.jpg');
 const DEFAULT_AVATAR_PATH = path.resolve(__dirname, '..', '..', 'assets', 'bot-avatar.jpg');
 
+/**
+ * Kategorie spraw dostępne w formularzu ticketa pomocy (wyłącznie dla systemu Pomoc).
+ */
+const SUPPORT_ISSUE_TYPES = Object.freeze([
+  Object.freeze({
+    id: 'exchange_issue',
+    label: 'Problem z wymianą / Reklamacja',
+    description: 'Spór, opóźnienie lub problem podczas wymiany',
+    emoji: '⚠️',
+  }),
+  Object.freeze({
+    id: 'user_report',
+    label: 'Zgłoszenie użytkownika / realizatora',
+    description: 'Skarga, oszustwo lub złamanie regulaminu',
+    emoji: '🚨',
+  }),
+  Object.freeze({
+    id: 'general_question',
+    label: 'Pytanie ogólne / Pomoc',
+    description: 'Pytanie o serwer, prowizje lub działanie bota',
+    emoji: '❓',
+  }),
+  Object.freeze({
+    id: 'other',
+    label: 'Współpraca / Inne',
+    description: 'Propozycje, partnerstwo lub inna sprawa',
+    emoji: '📂',
+  }),
+]);
+
+const SUPPORT_ISSUE_TYPE_MAP = new Map(SUPPORT_ISSUE_TYPES.map((t) => [t.id, t]));
+
+function getSupportIssueTypeLabel(issueTypeId) {
+  return SUPPORT_ISSUE_TYPE_MAP.get(issueTypeId)?.label || null;
+}
+
 function resolveBannerMedia(guildConfig) {
   const files = [];
   let url = null;
@@ -397,16 +433,34 @@ function buildCategoryModal(categoryId, guild = null) {
       .addLabelComponents(...buildExchangeModalLabels({ guild }));
   }
 
-  return buildSupportCreateModal();
+  return buildSupportCreateModal(guild);
 }
 
 /**
  * Dedykowany modal tworzenia ticketa pomocy ("Chciałbym otrzymać pomoc.").
  */
-function buildSupportCreateModal() {
+function buildSupportCreateModal(guild = null) {
+  const em = createEmojiResolver(guild);
+
+  const issueTypeSelect = new StringSelectMenuBuilder()
+    .setCustomId('issue_type')
+    .setPlaceholder('Wybierz kategorię zgłoszenia...')
+    .setRequired(true)
+    .setMinValues(1)
+    .setMaxValues(1)
+    .addOptions(
+      SUPPORT_ISSUE_TYPES.map((item) =>
+        new StringSelectMenuOptionBuilder()
+          .setLabel(item.label)
+          .setDescription(item.description)
+          .setValue(item.id)
+          .setEmoji(item.id === 'other' ? em.uiComp('sup_category') : item.emoji)
+      )
+    );
+
   const subjectInput = new TextInputBuilder()
     .setCustomId('subject')
-    .setPlaceholder('Krótki temat sprawy')
+    .setPlaceholder('Krótki temat sprawy (troll-tickety = czarna lista)')
     .setStyle(TextInputStyle.Short)
     .setRequired(true)
     .setMinLength(3)
@@ -424,6 +478,7 @@ function buildSupportCreateModal() {
     .setCustomId('support:modal_create')
     .setTitle('Potrzebne informacje — Pomoc')
     .addLabelComponents(
+      new LabelBuilder().setLabel('TYP ZGŁOSZENIA:').setStringSelectMenuComponent(issueTypeSelect),
       new LabelBuilder().setLabel('TEMAT:').setTextInputComponent(subjectInput),
       new LabelBuilder().setLabel('OPIS SPRAWY:').setTextInputComponent(detailsInput)
     );
@@ -523,6 +578,44 @@ function buildSupportAddUserModal(ticketId) {
     .setTitle('Dodaj osobę do ticketa pomocy')
     .addLabelComponents(
       new LabelBuilder().setLabel('Wybierz użytkownika').setUserSelectMenuComponent(userSelect)
+    );
+}
+
+/**
+ * Dedykowany modal usuwania osoby z ticketa pomocy.
+ */
+function buildSupportRemoveUserModal(ticketId) {
+  const userSelect = new UserSelectMenuBuilder()
+    .setCustomId('target_user')
+    .setPlaceholder('Wyszukaj osobę do usunięcia z kanału...')
+    .setRequired(true)
+    .setMinValues(1)
+    .setMaxValues(1);
+
+  return new ModalBuilder()
+    .setCustomId(`support:modal_remove_user:${ticketId}`)
+    .setTitle('Usuń osobę z ticketa pomocy')
+    .addLabelComponents(
+      new LabelBuilder().setLabel('Wybierz użytkownika do usunięcia').setUserSelectMenuComponent(userSelect)
+    );
+}
+
+/**
+ * Dedykowany modal zamknięcia troll-ticketa pomocy wraz z dodaniem autora na czarną listę.
+ */
+function buildSupportCloseBlacklistModal(ticketId) {
+  const reasonInput = new TextInputBuilder()
+    .setCustomId('reason')
+    .setPlaceholder('Np. Troll-ticket / spam / nadużycie systemu pomocy')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false)
+    .setMaxLength(200);
+
+  return new ModalBuilder()
+    .setCustomId(`support:modal_close_blacklist:${ticketId}`)
+    .setTitle('Zamknij + Blacklista 10 min')
+    .addLabelComponents(
+      new LabelBuilder().setLabel('Powód blokady na 10 min i zamknięcia').setTextInputComponent(reasonInput)
     );
 }
 
@@ -696,29 +789,82 @@ function buildTicketSummaryComponents(ticket, { mentionLine = null, guild = null
  */
 function buildSupportSummaryComponents(ticket, { mentionLine = null, guild = null } = {}) {
   const em = createEmojiResolver(guild);
-  const arrow = em.uiText('arrow');
   const isClosed = ticket.status === 'CLOSED';
+  const isClaimed = Boolean(ticket.claimedBy) && !isClosed;
+  const issueTypeLabel = getSupportIssueTypeLabel(ticket.issueType);
 
   let statusText = '`Oczekuje na moderatora`';
   if (isClosed) {
     statusText = '`ZAMKNIĘTY`';
-  } else if (ticket.claimedBy) {
+  } else if (isClaimed) {
     statusText = `Przejęty przez <@${ticket.claimedBy}> ${em.uiText('success')}`;
+  } else if (ticket.escalatedAt) {
+    statusText = '`Przekazany do Administracji`';
   }
 
+  const statusIcon = isClaimed
+    ? em.uiText('sup_status')
+    : isClosed
+      ? em.uiText('sup_close')
+      : em.uiText('sup_status_loading');
+
   const detailLines = [
-    `> ${em.uiText('user')} **Zgłaszający:** <@${ticket.creatorId}>`,
-    `> ${em.uiText('info')} **Temat:** \`${sanitizeInlineCode(ticket.subject || 'Brak tematu')}\``,
-    `> ${arrow} **Szczegóły:** ${sanitizeUserText(ticket.details || 'Brak opisu.', 1000)}`,
-    `> ${em.uiText('shield')} **Status:** ${statusText}`,
+    `> ${em.uiText('sup_reporter')} **Zgłaszający:** <@${ticket.creatorId}>`,
+    ...(issueTypeLabel
+      ? [`> ${em.uiText('sup_category')} **Typ zgłoszenia:** \`${sanitizeInlineCode(issueTypeLabel)}\``]
+      : []),
+    `> ${em.uiText('sup_topic')} **Temat:** \`${sanitizeInlineCode(ticket.subject || 'Brak tematu')}\``,
+    `> ${em.uiText('sup_details')} **Szczegóły:** ${sanitizeUserText(ticket.details || 'Brak opisu.', 1000)}`,
+    `> ${statusIcon} **Status:** ${statusText}`,
   ];
 
+  // Dynamiczne menu: przed przejęciem tylko "Przejmij ticketa", po przejęciu "Przejmij" znika i pojawia się "Odprzejmij ticketa"
   const options = [
-    new StringSelectMenuOptionBuilder().setLabel('Przejmij ticketa').setValue('claim').setEmoji(em.uiComp('timer')),
-    new StringSelectMenuOptionBuilder().setLabel('Dodaj osobę').setValue('add_user').setEmoji(em.uiComp('user')),
-    new StringSelectMenuOptionBuilder().setLabel('Powiadom Moderatora').setValue('notify').setEmoji(em.uiComp('bell')),
-    new StringSelectMenuOptionBuilder().setLabel('Odprzejmij ticketa').setValue('unclaim').setEmoji(em.uiComp('hammer')),
-    new StringSelectMenuOptionBuilder().setLabel('Zamknij ticketa').setValue('close').setEmoji(em.uiComp('shield')),
+    ...(!isClaimed
+      ? [
+          new StringSelectMenuOptionBuilder()
+            .setLabel('Przejmij ticketa')
+            .setDescription('Przejmij obsługę tego zgłoszenia (Obsługa)')
+            .setValue('claim')
+            .setEmoji(em.uiComp('sup_claim')),
+        ]
+      : [
+          new StringSelectMenuOptionBuilder()
+            .setLabel('Odprzejmij ticketa')
+            .setDescription('Zwolnij ticket z powrotem do puli (Obsługa)')
+            .setValue('unclaim')
+            .setEmoji(em.uiComp('hammer')),
+        ]),
+    new StringSelectMenuOptionBuilder()
+      .setLabel('Dodaj osobę')
+      .setDescription('Nadaj wybranej osobie dostęp do kanału (Obsługa)')
+      .setValue('add_user')
+      .setEmoji(em.uiComp('sup_add_user')),
+    new StringSelectMenuOptionBuilder()
+      .setLabel('Usuń osobę')
+      .setDescription('Odbierz wybranej osobie dostęp do kanału (Obsługa)')
+      .setValue('remove_user')
+      .setEmoji(em.uiComp('sup_remove_user')),
+    new StringSelectMenuOptionBuilder()
+      .setLabel('Powiadom Moderatora')
+      .setDescription('Wyślij przypomnienie do obsługi (Zgłaszający)')
+      .setValue('notify')
+      .setEmoji(em.uiComp('sup_bell')),
+    new StringSelectMenuOptionBuilder()
+      .setLabel('Przekaż do Admina')
+      .setDescription('Eskaluj sprawę do Administracji (Obsługa)')
+      .setValue('escalate')
+      .setEmoji(em.uiComp('sup_escalate')),
+    new StringSelectMenuOptionBuilder()
+      .setLabel('Zamknij ticketa')
+      .setDescription('Zamknij zgłoszenie i zapisz transkrypt (Obsługa)')
+      .setValue('close')
+      .setEmoji(em.uiComp('sup_close')),
+    new StringSelectMenuOptionBuilder()
+      .setLabel('Zamknij + Blacklista (10 min)')
+      .setDescription('Zamknij troll-ticket i zablokuj autora na 10 min (Mod/Admin)')
+      .setValue('close_blacklist')
+      .setEmoji(em.uiComp('sup_blacklist')),
   ];
 
   const manageMenu = new StringSelectMenuBuilder()
@@ -747,6 +893,39 @@ function buildSupportSummaryComponents(ticket, { mentionLine = null, guild = nul
   components.push(container);
 
   return components;
+}
+
+/**
+ * Karta Components V2 wysyłana po eskalacji ticketa pomocy do Administracji.
+ */
+function buildSupportEscalatedPayload({ ticket, actorId, adminRoleId = null, guild = null }) {
+  const em = createEmojiResolver(guild);
+
+  const container = new ContainerBuilder()
+    .setAccentColor(COLORS.WARN_YELLOW)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        [
+          `> ${em.uiText('sup_escalate')} **Ticket pomocy #${ticket.ticketNumber} został przekazany do Administracji przez:** <@${actorId}>`,
+          `> ${em.uiText('info')} **Administracja może teraz przejąć zgłoszenie z menu powyżej.**`,
+        ].join('\n')
+      )
+    )
+    .addSeparatorComponents(smallDivider())
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)
+    );
+
+  const components = [];
+  if (adminRoleId) {
+    components.push(new TextDisplayBuilder().setContent(`<@&${adminRoleId}>`));
+  }
+  components.push(container);
+
+  return {
+    components,
+    flags: MessageFlags.IsComponentsV2,
+  };
 }
 
 /**
@@ -1375,8 +1554,13 @@ module.exports = {
   buildSupportCreateModal,
   buildSupportSummaryComponents,
   buildSupportClaimedPayload,
+  buildSupportEscalatedPayload,
   buildSupportCloseReasonModal,
+  buildSupportCloseBlacklistModal,
   buildSupportAddUserModal,
+  buildSupportRemoveUserModal,
+  SUPPORT_ISSUE_TYPES,
+  getSupportIssueTypeLabel,
   buildCalculatorModal,
   buildEditTicketModal,
   buildCloseReasonModal,

@@ -48,6 +48,50 @@ const UI_EMOJI_PREFERENCES = Object.freeze({
   heart: ['heart'],
   calc: ['calc', 'calculator', 'developer'],
   bell: ['timer'],
+  '20zl': ['20zl', 'pln20'],
+  '50zl': ['50zl', 'pln50'],
+  '100zl': ['100zl', 'pln100'],
+  '200zl': ['200zl', 'pln200'],
+  '500zl': ['500zl', 'pln500'],
+  sup_reporter: ['sup_reporter', 'user'],
+  sup_topic: ['sup_topic', 'info'],
+  sup_details: ['sup_details', 'arrow'],
+  sup_status: ['sup_status', 'shield'],
+  sup_status_loading: ['sup_status_loading', 'sup_status', 'timer'],
+  sup_category: ['sup_category', 'info'],
+  sup_bell: ['sup_bell', 'timer'],
+  sup_claim: ['sup_claim', 'success', 'timer'],
+  sup_add_user: ['sup_add_user', 'user'],
+  sup_remove_user: ['sup_remove_user', 'hammer'],
+  sup_escalate: ['sup_escalate', 'exchanger'],
+  sup_close: ['sup_close', 'shield'],
+  sup_blacklist: ['sup_blacklist', 'hammer'],
+});
+
+const BANKNOTE_EMOJI_PREFERENCES = Object.freeze({
+  20: ['20zl', 'pln20'],
+  50: ['50zl', 'pln50'],
+  100: ['100zl', 'pln100'],
+  200: ['200zl', 'pln200'],
+  500: ['500zl', 'pln500'],
+  '20zl': ['20zl', 'pln20'],
+  '50zl': ['50zl', 'pln50'],
+  '100zl': ['100zl', 'pln100'],
+  '200zl': ['200zl', 'pln200'],
+  '500zl': ['500zl', 'pln500'],
+  sup_reporter: ['sup_reporter', 'user'],
+  sup_topic: ['sup_topic', 'info'],
+  sup_details: ['sup_details', 'arrow'],
+  sup_status: ['sup_status', 'shield'],
+  sup_status_loading: ['sup_status_loading', 'sup_status', 'timer'],
+  sup_category: ['sup_category', 'info'],
+  sup_bell: ['sup_bell', 'timer'],
+  sup_claim: ['sup_claim', 'success', 'timer'],
+  sup_add_user: ['sup_add_user', 'user'],
+  sup_remove_user: ['sup_remove_user', 'hammer'],
+  sup_escalate: ['sup_escalate', 'exchanger'],
+  sup_close: ['sup_close', 'shield'],
+  sup_blacklist: ['sup_blacklist', 'hammer'],
 });
 
 const UI_UNICODE_FALLBACK = Object.freeze({
@@ -68,6 +112,24 @@ const UI_UNICODE_FALLBACK = Object.freeze({
   heart: '💖',
   calc: '🧮',
   bell: '🔔',
+  '20zl': '💵',
+  '50zl': '💵',
+  '100zl': '💵',
+  '200zl': '💵',
+  '500zl': '💵',
+  sup_reporter: '👤',
+  sup_topic: '🏷️',
+  sup_details: '📝',
+  sup_status: '🟢',
+  sup_status_loading: '⏳',
+  sup_category: '📂',
+  sup_bell: '🔔',
+  sup_claim: '✅',
+  sup_add_user: '➕',
+  sup_remove_user: '➖',
+  sup_escalate: '⬆️',
+  sup_close: '🔒',
+  sup_blacklist: '🚫',
 });
 
 function buildEmojiIndex(guild) {
@@ -145,6 +207,20 @@ function createEmojiResolver(guild) {
     return fallbackUnicode;
   }
 
+  function banknoteText(denomination, fallbackUnicode = '💵') {
+    const key = String(denomination).toLowerCase();
+    const custom = findFirstCustom(index, BANKNOTE_EMOJI_PREFERENCES[key] || [key]);
+    if (custom) return formatTextEmoji(custom);
+    return fallbackUnicode;
+  }
+
+  function banknoteComp(denomination, fallbackUnicode = '💵') {
+    const key = String(denomination).toLowerCase();
+    const custom = findFirstCustom(index, BANKNOTE_EMOJI_PREFERENCES[key] || [key]);
+    if (custom) return formatComponentEmoji(custom);
+    return fallbackUnicode;
+  }
+
   return {
     uiText,
     uiComp,
@@ -152,6 +228,8 @@ function createEmojiResolver(guild) {
     methodComp,
     currencyText,
     currencyComp,
+    banknoteText,
+    banknoteComp,
     count: index.size,
   };
 }
@@ -161,4 +239,5 @@ module.exports = {
   METHOD_EMOJI_PREFERENCES,
   CURRENCY_EMOJI_PREFERENCES,
   UI_EMOJI_PREFERENCES,
+  BANKNOTE_EMOJI_PREFERENCES,
 };
