@@ -101,13 +101,13 @@ module.exports = {
       rolesToAdd.push(guildConfig.sellerRoleId);
     }
 
-    const targetLimitRoleId = pickLimitRoleIdForAmount(guildConfig, amountPln);
+    const targetLimitRoleId = pickLimitRoleIdForAmount(guildConfig, amountPln, guild);
     if (targetLimitRoleId && guild.roles.cache.has(targetLimitRoleId)) {
       rolesToAdd.push(targetLimitRoleId);
     }
 
     // Usuń ewentualne stare, inne role limitowe (np. przy zmianie z limit 20 na limit 100)
-    const allSavedLimitIds = getAllSavedLimitRoleIds(guildConfig);
+    const allSavedLimitIds = getAllSavedLimitRoleIds(guildConfig, guild);
     const rolesToRemove = allSavedLimitIds.filter(
       (id) => id !== targetLimitRoleId && targetMember.roles.cache.has(id)
     );

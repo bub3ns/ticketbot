@@ -93,10 +93,23 @@ function getEligibleLimitRoles(guild, amountGrosze, guildConfig = null) {
 }
 
 /**
- * Dobiera ID zapisanej roli limitowej odpowiadającej podanej kwocie PLN dla /newseller.
- * kwota === 0 lub > 200 -> NO LIMIT; <= 20 -> limit 20; <= 50 -> limit 50; <= 100 -> limit 100; <= 200 -> limit 200.
+ * Dobiera ID roli limitowej odpowiadającej podanej kwocie PLN dla /newseller.
+ * Jeśli przekazano `guild`, automatycznie wykrywa również role limitowe po nazwie (np. [ LIMIT 20/50/100/200/500/1000 ], [ NO LIMIT ]).
+ * kwota === 0 -> NO LIMIT; w przeciwnym razie najmniejsza rola z limitem >= kwota (lub NO LIMIT).
  */
-function pickLimitRoleIdForAmount(guildConfig, amountPln) {
+function pickLimitRoleIdForAmount(guildConfig, amountPln, guild = null) {
+  if (guild) {
+    const guildRoles = getGuildLimitRoles(guild, guildConfig);
+    if (guildRoles.length > 0) {
+      if (amountPln === 0) {
+        const noLimit = guildRoles.find((r) => r.limitGrosze === Infinity);
+        return noLimit ? noLimit.role.id : guildRoles[guildRoles.length - 1].role.id;
+      }
+      const targetGrosze = amountPln * 100;
+      const match = guildRoles.find((r) => r.limitGrosze >= targetGrosze);
+      return match ? match.role.id : guildRoles[guildRoles.length - 1].role.id;
+    }
+  }
   if (!guildConfig) return null;
   if (amountPln === 0 || amountPln > 200) return guildConfig.nolimitRoleId || null;
   if (amountPln <= 20) return guildConfig.limit20RoleId || guildConfig.limit50RoleId || guildConfig.nolimitRoleId || null;
@@ -105,15 +118,25 @@ function pickLimitRoleIdForAmount(guildConfig, amountPln) {
   return guildConfig.limit200RoleId || guildConfig.nolimitRoleId || null;
 }
 
-function getAllSavedLimitRoleIds(guildConfig) {
-  if (!guildConfig) return [];
-  return [
-    guildConfig.limit20RoleId,
-    guildConfig.limit50RoleId,
-    guildConfig.limit100RoleId,
-    guildConfig.limit200RoleId,
-    guildConfig.nolimitRoleId,
-  ].filter(Boolean);
+function getAllSavedLimitRoleIds(guildConfig, guild = null) {
+  const ids = new Set();
+  if (guildConfig) {
+    for (const id of [
+      guildConfig.limit20RoleId,
+      guildConfig.limit50RoleId,
+      guildConfig.limit100RoleId,
+      guildConfig.limit200RoleId,
+      guildConfig.nolimitRoleId,
+    ]) {
+      if (id) ids.add(id);
+    }
+  }
+  if (guild) {
+    for (const item of getGuildLimitRoles(guild, guildConfig)) {
+      ids.add(item.role.id);
+    }
+  }
+  return Array.from(ids);
 }
 
 /**

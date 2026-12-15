@@ -2462,3 +2462,177 @@ test('Orders DB queries, status filters, summary stats, and slash command regist
     db.close();
   }
 });
+
+test('Seller wallets DB, crypto validators, snowy-blue claimed ticket card, and src/branding assets', () => {
+  const fs = require('node:fs');
+  const { COLORS } = require('../config/defaults');
+  const { TicketDatabase } = require('../src/db/database');
+  const {
+    isValidBitcoinAddress,
+    isValidEthereumAddress,
+    isValidSolanaAddress,
+    validateSellerPaymentValue,
+  } = require('../src/security/sanitize');
+  const {
+    buildTicketClaimedPayload,
+    buildTicketPanelPayload,
+    DEFAULT_AVATAR_PATH,
+    DEFAULT_BANNER_PATH,
+  } = require('../src/services/ui');
+
+  // 1. Branding files live in src/branding (not root assets/)
+  assert.ok(DEFAULT_BANNER_PATH.includes('branding'));
+  assert.ok(DEFAULT_AVATAR_PATH.includes('branding'));
+  assert.equal(fs.existsSync(DEFAULT_BANNER_PATH), true);
+  assert.equal(fs.existsSync(DEFAULT_AVATAR_PATH), true);
+  const panel = buildTicketPanelPayload({}, null);
+  assert.equal(panel.files.length, 1);
+
+  // 2. Validators
+  assert.equal(isValidBitcoinAddress('bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'), true);
+  assert.equal(isValidBitcoinAddress('not-a-btc-address'), false);
+  assert.equal(isValidEthereumAddress('0x71C7656EC7ab88b098defB751B7401B5f6d8976F'), true);
+  assert.equal(isValidEthereumAddress('0x1234'), false);
+  assert.equal(isValidSolanaAddress('7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU'), true);
+  assert.equal(isValidSolanaAddress('short'), false);
+  assert.equal(validateSellerPaymentValue('btc', 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4').ok, true);
+  assert.equal(validateSellerPaymentValue('btc', 'ltc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh').ok, false);
+  assert.equal(validateSellerPaymentValue('blik', '+48 500 123 456').ok, true);
+  assert.equal(validateSellerPaymentValue('blik', '@everyone hack').ok, false);
+
+  // 3. DB wallet storage & LTC sync with /newseller
+  const db = new TicketDatabase(':memory:');
+  try {
+    const g1 = '111111111111111111';
+    const sellerId = '222222222222222222';
+    db.upsertSeller(g1, sellerId, {
+      ltcAddress: 'ltc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh',
+      limitGrosze: 50000,
+      addedBy: '999999999999999999',
+    });
+
+    const initialWallets = db.getSellerWallets(g1, sellerId);
+    assert.equal(initialWallets.ltc, 'ltc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh');
+    assert.equal(initialWallets.btc, undefined);
+
+    // 4. Claimed ticket card: BTC -> LTC when seller ONLY has LTC -> missing Bitcoin wallet warning + snowy-blue accent
+    const btcTicket = {
+      creatorId: '333333333333333333',
+      categoryType: 'exchange',
+      fromMethod: 'btc',
+      toMethod: 'ltc',
+    };
+    const missingBtcPayload = buildTicketClaimedPayload({
+      ticket: btcTicket,
+      winnerId: sellerId,
+      sellerWallets: initialWallets,
+    });
+    const missingJson = JSON.stringify(missingBtcPayload.components.map((c) => c.toJSON()));
+    const containerJson = missingBtcPayload.components[1].toJSON();
+    assert.equal(containerJson.accent_color, COLORS.SNOW_BLUE);
+    assert.equal(COLORS.SNOW_BLUE, 0xa5d8ff);
+    assert.ok(missingJson.includes('nie ma dodanego portfela'));
+    assert.ok(missingJson.includes('Bitcoin (BTC)'));
+    assert.equal(missingJson.includes('Realizator poda'), false);
+
+    // 5. After adding BTC wallet via /seller portfel-ustaw -> shows the BTC wallet address
+    db.setSellerWallet(g1, sellerId, 'btc', 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4', sellerId);
+    const updatedWallets = db.getSellerWallets(g1, sellerId);
+    const withBtcPayload = buildTicketClaimedPayload({
+      ticket: btcTicket,
+      winnerId: sellerId,
+      sellerWallets: updatedWallets,
+    });
+    const withBtcJson = JSON.stringify(withBtcPayload.components.map((c) => c.toJSON()));
+    assert.ok(withBtcJson.includes('bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'));
+    assert.ok(!withBtcJson.includes('nie ma dodanego portfela'));
+
+    // 6. Code-based method (KOD BLIK -> PSC) doesn't warn about missing wallet
+    const kodBlikPayload = buildTicketClaimedPayload({
+      ticket: { creatorId: '333333333333333333', categoryType: 'exchange', fromMethod: 'kod_blik', toMethod: 'psc' },
+      winnerId: sellerId,
+      sellerWallets: updatedWallets,
+    });
+    const kodBlikJson = JSON.stringify(kodBlikPayload.components.map((c) => c.toJSON()));
+    assert.ok(kodBlikJson.includes('nie wymaga adresu portfela'));
+
+    // 7. Delete wallet & remove seller cleanup
+    assert.equal(db.deleteSellerWallet(g1, sellerId, 'btc'), true);
+    assert.equal(db.getSellerWallets(g1, sellerId).btc, undefined);
+    assert.equal(db.removeSeller(g1, sellerId), true);
+    assert.deepEqual(db.getSellerWallets(g1, sellerId), {});
+  } finally {
+    db.close();
+  }
+});
+
+test('Fixed Realizator and Customer role IDs default in guild config and Customer role is auto-granted on completed exchange', async () => {
+  const { PermissionFlagsBits } = require('discord.js');
+  const { FIXED_ROLES } = require('../config/defaults');
+  const { TicketDatabase } = require('../src/db/database');
+  const { TicketService } = require('../src/services/ticketService');
+
+  assert.equal(FIXED_ROLES.SELLER_ROLE_ID, '1581373881451806931');
+  assert.equal(FIXED_ROLES.CUSTOMER_ROLE_ID, '1581759883488002138');
+
+  const db = new TicketDatabase(':memory:');
+  try {
+    const cfg = db.getOrCreateGuildConfig('1581364923915698242');
+    assert.equal(cfg.sellerRoleId, '1581373881451806931');
+    assert.equal(cfg.customerRoleId, '1581759883488002138');
+
+    const addedRoles = [];
+    const clientMember = {
+      id: '333333333333333333',
+      roles: {
+        cache: new Map(),
+        add: async (roleId) => {
+          addedRoles.push(roleId);
+        },
+      },
+    };
+    const mockGuild = {
+      id: '1581364923915698242',
+      roles: {
+        cache: new Map([
+          [
+            FIXED_ROLES.CUSTOMER_ROLE_ID,
+            { id: FIXED_ROLES.CUSTOMER_ROLE_ID, managed: false, position: 5 },
+          ],
+        ]),
+      },
+      members: {
+        me: {
+          permissions: { has: (bit) => bit === PermissionFlagsBits.ManageRoles },
+          roles: { highest: { position: 20 } },
+        },
+        cache: new Map([[clientMember.id, clientMember]]),
+      },
+    };
+
+    const svc = new TicketService({ db });
+    const granted = await svc.grantCustomerRole(mockGuild, cfg, clientMember.id);
+    assert.equal(granted, true);
+    assert.deepEqual(addedRoles, ['1581759883488002138']);
+
+    // Auto-wykrywanie ról limitowych w /newseller nawet bez zapisanych limit*_role_id w bazie
+    const { pickLimitRoleIdForAmount, getAllSavedLimitRoleIds } = require('../src/security/permissions');
+    const guildWithLimits = {
+      id: 'g1',
+      roles: {
+        cache: new Map([
+          ['r20', { id: 'r20', name: '[ LIMIT 20 ]', managed: false }],
+          ['r100', { id: 'r100', name: '[ LIMIT 100 ]', managed: false }],
+          ['r500', { id: 'r500', name: '[ LIMIT 500 ]', managed: false }],
+          ['rnl', { id: 'rnl', name: '[ NO LIMIT ]', managed: false }],
+        ]),
+      },
+    };
+    assert.equal(pickLimitRoleIdForAmount({}, 100, guildWithLimits), 'r100');
+    assert.equal(pickLimitRoleIdForAmount({}, 500, guildWithLimits), 'r500');
+    assert.equal(pickLimitRoleIdForAmount({}, 0, guildWithLimits), 'rnl');
+    assert.equal(getAllSavedLimitRoleIds({}, guildWithLimits).length, 4);
+  } finally {
+    db.close();
+  }
+});

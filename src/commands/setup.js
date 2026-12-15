@@ -57,6 +57,9 @@ module.exports = {
           opt.setName('rola_realizatora').setDescription('Główna rola realizatora (Realizator)')
         )
         .addRoleOption((opt) =>
+          opt.setName('rola_customera').setDescription('Rola klienta (Customer) nadawana po zakończonej wymianie')
+        )
+        .addRoleOption((opt) =>
           opt.setName('rola_admina').setDescription('Dodatkowa rola administratora bota')
         )
         .addRoleOption((opt) =>
@@ -315,6 +318,7 @@ module.exports = {
     const patch = {};
     const roleFields = [
       ['rola_realizatora', 'sellerRoleId'],
+      ['rola_customera', 'customerRoleId'],
       ['rola_admina', 'adminRoleId'],
       ['rola_moderatora', 'supportRoleId'],
       ['rola_limit_20', 'limit20RoleId'],
@@ -432,6 +436,7 @@ function buildConfigEmbed(cfg, guild) {
     .setTitle('⚙️ Konfiguracja — Ticket Bot')
     .addFields(
       { name: 'Rola Realizatora', value: fmtRole(cfg.sellerRoleId), inline: true },
+      { name: 'Rola Customera', value: fmtRole(cfg.customerRoleId), inline: true },
       { name: 'Rola Moderatora (Pomoc)', value: fmtRole(cfg.supportRoleId), inline: true },
       { name: 'Kanał Logów', value: fmtChan(cfg.logChannelId), inline: true },
       {

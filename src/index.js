@@ -36,14 +36,14 @@ function sha256File(filePath) {
  * Jednorazowa synchronizacja avatara i banera profilu bota na podstawie SHA-256,
  * aby uniknąć rate-limitów Discord API przy ponownych restartach.
  */
-async function syncBotProfileAssets(readyClient, db, logger) {
+async function syncBotProfileBranding(readyClient, db, logger) {
   if (fs.existsSync(DEFAULT_AVATAR_PATH)) {
     try {
       const { buf, hash } = sha256File(DEFAULT_AVATAR_PATH);
       if (db.getMeta('avatar_sha256') !== hash) {
         await readyClient.user.setAvatar(buf);
         db.setMeta('avatar_sha256', hash);
-        logger.info('Zaktualizowano avatar bota (assets/bot-avatar.jpg).');
+        logger.info('Zaktualizowano avatar bota (src/branding/bot-avatar.jpg).');
       }
     } catch (err) {
       logger.warn('Nie udało się zaktualizować avatara bota (prawdopodobnie rate-limit Discorda):', err.message);
@@ -56,7 +56,7 @@ async function syncBotProfileAssets(readyClient, db, logger) {
       if (db.getMeta('banner_sha256') !== hash) {
         await readyClient.user.setBanner(buf);
         db.setMeta('banner_sha256', hash);
-        logger.info('Zaktualizowano baner profilu bota (assets/ticket-banner.jpg).');
+        logger.info('Zaktualizowano baner profilu bota (src/branding/ticket-banner.jpg).');
       }
     } catch (err) {
       logger.warn('Nie udało się zaktualizować banera profilu bota:', err.message);
@@ -196,7 +196,7 @@ async function main() {
         activities: [{ name: BRAND.PRESENCE_TEXT, type: ActivityType.Watching }],
       });
 
-      await syncBotProfileAssets(readyClient, db, logger);
+      await syncBotProfileBranding(readyClient, db, logger);
 
       try {
         await deployCommands(env, logger);

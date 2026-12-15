@@ -32,6 +32,7 @@ const {
   FROM_METHODS,
   LIMITS,
   METHOD_MAP,
+  SELLER_PAYMENT_METHOD_MAP,
   TICKET_CATEGORIES,
   TO_METHODS,
 } = require('../../config/defaults');
@@ -45,8 +46,8 @@ const {
   sanitizeUserText,
 } = require('../security/sanitize');
 
-const DEFAULT_BANNER_PATH = path.resolve(__dirname, '..', '..', 'assets', 'ticket-banner.jpg');
-const DEFAULT_AVATAR_PATH = path.resolve(__dirname, '..', '..', 'assets', 'bot-avatar.jpg');
+const DEFAULT_BANNER_PATH = path.resolve(__dirname, '..', 'branding', 'ticket-banner.jpg');
+const DEFAULT_AVATAR_PATH = path.resolve(__dirname, '..', 'branding', 'bot-avatar.jpg');
 
 /**
  * Kategorie spraw dostępne w formularzu ticketa pomocy (wyłącznie dla systemu Pomoc).
@@ -962,9 +963,58 @@ function buildSupportClaimedPayload({ ticket, claimerId, guild = null }) {
 }
 
 /**
+ * Buduje sekcję danych realizatora (adres portfela krypto lub dane do wpłaty)
+ * dopasowaną do metody wysyłanej przez klienta (`ticket.fromMethod`).
+ */
+function buildSellerPaymentSection(ticket, sellerWallets, em) {
+  const fromMethod = ticket?.fromMethod ? String(ticket.fromMethod).toLowerCase() : null;
+  if (!fromMethod) return null;
+
+  const wallets = sellerWallets && typeof sellerWallets === 'object' ? sellerWallets : {};
+  const sellerMethod = SELLER_PAYMENT_METHOD_MAP.get(fromMethod);
+  const methodInfo = METHOD_MAP.get(fromMethod);
+  const methodEmoji = em.methodText(fromMethod, methodInfo?.emoji || '💳');
+  const savedValue = typeof wallets[fromMethod] === 'string' ? wallets[fromMethod].trim() : '';
+
+  if (sellerMethod) {
+    if (savedValue) {
+      if (sellerMethod.kind === 'wallet') {
+        return [
+          `${em.uiText('exchanger')} **Dane realizatora do wpłaty**`,
+          `> ${methodEmoji} **Portfel ${sellerMethod.label}:**`,
+          `> \`${sanitizeInlineCode(savedValue, 140)}\``,
+          `-# ${em.uiText('shield')} Sprawdź dokładnie adres i sieć przed wysłaniem środków.`,
+        ].join('\n');
+      }
+
+      return [
+        `${em.uiText('exchanger')} **Dane realizatora do wpłaty**`,
+        `> ${methodEmoji} **${sellerMethod.label}:** \`${sanitizeInlineCode(savedValue, 140)}\``,
+        `-# ${em.uiText('shield')} Zweryfikuj dane odbiorcy przed wykonaniem przelewu.`,
+      ].join('\n');
+    }
+
+    const missingNoun = sellerMethod.kind === 'wallet' ? 'dodanego portfela' : 'dodanych danych płatności';
+
+    return [
+      `${em.uiText('exchanger')} **Dane realizatora do wpłaty**`,
+      `> ⚠️ **Realizator nie ma ${missingNoun} dla** ${methodEmoji} **${sellerMethod.label}**`,
+    ].join('\n');
+  }
+
+  // Metody oparte na kodzie / PIN-ie (np. KOD BLIK, PSC)
+  const methodLabel = methodInfo?.label || fromMethod.toUpperCase();
+  return [
+    `${em.uiText('exchanger')} **Dane realizatora do wpłaty**`,
+    `> ${methodEmoji} **Metoda wpłaty:** \`${methodLabel}\` — nie wymaga adresu portfela.`,
+    `-# ${em.uiText('info')} Przekaż kod / PIN na tym kanale po potwierdzeniu przez realizatora.`,
+  ].join('\n');
+}
+
+/**
  * Karta Components V2 wysyłana na kanale ticketa po przejęciu go przez moderatora / wymieniającego.
  */
-function buildTicketClaimedPayload({ ticket, winnerId, guild = null }) {
+function buildTicketClaimedPayload({ ticket, winnerId, guild = null, sellerWallets = null }) {
   const em = createEmojiResolver(guild);
   const isSupport = ticket?.categoryType === 'support';
   const noteLine = isSupport
@@ -972,12 +1022,23 @@ function buildTicketClaimedPayload({ ticket, winnerId, guild = null }) {
     : `> ${em.uiText('info')} **Możesz teraz bezpiecznie przejść do wymiany.**`;
 
   const container = new ContainerBuilder()
-    .setAccentColor(COLORS.BRAND_PURPLE)
+    .setAccentColor(COLORS.SNOW_BLUE)
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
         [`> ${em.uiText('success')} **Ticket został przejęty przez:** <@${winnerId}>`, noteLine].join('\n')
       )
-    )
+    );
+
+  if (!isSupport) {
+    const paymentSection = buildSellerPaymentSection(ticket, sellerWallets, em);
+    if (paymentSection) {
+      container
+        .addSeparatorComponents(smallDivider())
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(paymentSection));
+    }
+  }
+
+  container
     .addSeparatorComponents(smallDivider())
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(`-# ${em.uiText('bot')} ${BRAND.COPYRIGHT}`)

@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
-const { LIMITS } = require('../../config/defaults');
+const { FIXED_ROLES, LIMITS } = require('../../config/defaults');
 
 class TicketDatabase {
   constructor(dbPath) {
@@ -26,6 +26,7 @@ class TicketDatabase {
       CREATE TABLE IF NOT EXISTS guild_configs (
         guild_id TEXT PRIMARY KEY,
         seller_role_id TEXT,
+        customer_role_id TEXT,
         admin_role_id TEXT,
         support_role_id TEXT,
         limit20_role_id TEXT,
@@ -152,6 +153,19 @@ class TicketDatabase {
         PRIMARY KEY (guild_id, user_id)
       );
 
+      CREATE TABLE IF NOT EXISTS seller_wallets (
+        guild_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        method_id TEXT NOT NULL,
+        value TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, user_id, method_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_seller_wallets_guild_user
+        ON seller_wallets(guild_id, user_id);
+
       CREATE TABLE IF NOT EXISTS ticket_reviews (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         guild_id TEXT NOT NULL,
@@ -228,6 +242,7 @@ class TicketDatabase {
       this.db.exec('ALTER TABLE guild_configs ADD COLUMN buy_tier7_category_id TEXT');
     }
     for (const roleCol of [
+      'customer_role_id',
       'limit20_role_id',
       'limit50_role_id',
       'limit100_role_id',
@@ -244,6 +259,13 @@ class TicketDatabase {
         this.db.exec(`ALTER TABLE guild_configs ADD COLUMN ${roleCol} TEXT`);
       }
     }
+    // Uzupełnij stałe domyślne ID ról (Realizator i Customer), jeśli jeszcze nie zapisano w bazie
+    this.db
+      .prepare('UPDATE guild_configs SET seller_role_id = ? WHERE seller_role_id IS NULL')
+      .run(FIXED_ROLES.SELLER_ROLE_ID);
+    this.db
+      .prepare('UPDATE guild_configs SET customer_role_id = ? WHERE customer_role_id IS NULL')
+      .run(FIXED_ROLES.CUSTOMER_ROLE_ID);
     if (!names.has('support_counter')) {
       this.db.exec('ALTER TABLE guild_configs ADD COLUMN support_counter INTEGER NOT NULL DEFAULT 0');
     }
@@ -294,8 +316,8 @@ class TicketDatabase {
     this.stmts = {
       getGuildConfig: this.db.prepare('SELECT * FROM guild_configs WHERE guild_id = ?'),
       ensureGuildConfig: this.db.prepare(`
-        INSERT INTO guild_configs (guild_id, updated_at)
-        VALUES (?, ?)
+        INSERT INTO guild_configs (guild_id, seller_role_id, customer_role_id, updated_at)
+        VALUES (?, '${FIXED_ROLES.SELLER_ROLE_ID}', '${FIXED_ROLES.CUSTOMER_ROLE_ID}', ?)
         ON CONFLICT(guild_id) DO NOTHING
       `),
       incrementCounter: this.db.prepare(`
@@ -490,6 +512,30 @@ class TicketDatabase {
         ORDER BY COALESCE(limit_grosze, 999999999) DESC, created_at ASC
         LIMIT 25
       `),
+      upsertSellerWallet: this.db.prepare(`
+        INSERT INTO seller_wallets (guild_id, user_id, method_id, value, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(guild_id, user_id, method_id)
+        DO UPDATE SET
+          value = excluded.value,
+          updated_by = excluded.updated_by,
+          updated_at = excluded.updated_at
+      `),
+      getSellerWallets: this.db.prepare(`
+        SELECT method_id, value, updated_by, updated_at
+        FROM seller_wallets
+        WHERE guild_id = ? AND user_id = ?
+        ORDER BY method_id ASC
+      `),
+      deleteSellerWallet: this.db.prepare(`
+        DELETE FROM seller_wallets WHERE guild_id = ? AND user_id = ? AND method_id = ?
+      `),
+      deleteAllSellerWallets: this.db.prepare(`
+        DELETE FROM seller_wallets WHERE guild_id = ? AND user_id = ?
+      `),
+      updateSellerLtcAddress: this.db.prepare(`
+        UPDATE sellers SET ltc_address = ?, updated_at = ? WHERE guild_id = ? AND user_id = ?
+      `),
       getReviewByTicket: this.db.prepare(`
         SELECT * FROM ticket_reviews WHERE guild_id = ? AND ticket_id = ?
       `),
@@ -583,7 +629,8 @@ class TicketDatabase {
     if (!row) return null;
     return {
       guildId: row.guild_id,
-      sellerRoleId: row.seller_role_id,
+      sellerRoleId: row.seller_role_id || FIXED_ROLES.SELLER_ROLE_ID,
+      customerRoleId: row.customer_role_id || FIXED_ROLES.CUSTOMER_ROLE_ID,
       adminRoleId: row.admin_role_id,
       supportRoleId: row.support_role_id || null,
       limit20RoleId: row.limit20_role_id || null,
@@ -688,6 +735,7 @@ class TicketDatabase {
   updateGuildConfig(guildId, patch) {
     const allowedColumns = Object.freeze({
       sellerRoleId: 'seller_role_id',
+      customerRoleId: 'customer_role_id',
       adminRoleId: 'admin_role_id',
       supportRoleId: 'support_role_id',
       limit20RoleId: 'limit20_role_id',
@@ -969,6 +1017,9 @@ class TicketDatabase {
     this.runInTransaction(() => {
       this.stmts.upsertSeller.run(guildId, userId, ltcAddress, limitGrosze, addedBy, now, now);
       this.stmts.upsertSellerLimit.run(guildId, userId, limitGrosze, addedBy, now);
+      if (ltcAddress && String(ltcAddress).trim()) {
+        this.stmts.upsertSellerWallet.run(guildId, userId, 'ltc', String(ltcAddress).trim(), addedBy, now);
+      }
     });
     return this.getSeller(guildId, userId);
   }
@@ -991,8 +1042,54 @@ class TicketDatabase {
     return this.runInTransaction(() => {
       const sRes = this.stmts.deleteSeller.run(guildId, userId);
       const lRes = this.stmts.deleteSellerLimit.run(guildId, userId);
-      return sRes.changes > 0 || lRes.changes > 0;
+      const wRes = this.stmts.deleteAllSellerWallets.run(guildId, userId);
+      return sRes.changes > 0 || lRes.changes > 0 || wRes.changes > 0;
     });
+  }
+
+  setSellerWallet(guildId, userId, methodId, value, updatedBy) {
+    const now = Date.now();
+    const cleanMethod = String(methodId || '').trim().toLowerCase();
+    const cleanValue = String(value || '').trim();
+    this.runInTransaction(() => {
+      this.stmts.upsertSellerWallet.run(guildId, userId, cleanMethod, cleanValue, updatedBy, now);
+      if (cleanMethod === 'ltc') {
+        this.stmts.updateSellerLtcAddress.run(cleanValue, now, guildId, userId);
+      }
+    });
+    return this.getSellerWallets(guildId, userId);
+  }
+
+  deleteSellerWallet(guildId, userId, methodId) {
+    const now = Date.now();
+    const cleanMethod = String(methodId || '').trim().toLowerCase();
+    return this.runInTransaction(() => {
+      const res = this.stmts.deleteSellerWallet.run(guildId, userId, cleanMethod);
+      let ltcCleared = false;
+      if (cleanMethod === 'ltc') {
+        const upd = this.stmts.updateSellerLtcAddress.run('', now, guildId, userId);
+        ltcCleared = upd.changes > 0;
+      }
+      return res.changes > 0 || ltcCleared;
+    });
+  }
+
+  getSellerWallets(guildId, userId) {
+    const rows = this.stmts.getSellerWallets.all(guildId, userId);
+    const wallets = {};
+    for (const r of rows) {
+      if (r.method_id && r.value) {
+        wallets[r.method_id] = r.value;
+      }
+    }
+    // Kompatybilność wsteczna: jeśli realizator był dodany przez /newseller przed migracją tabeli seller_wallets
+    if (!wallets.ltc) {
+      const seller = this.stmts.getSeller.get(guildId, userId);
+      if (seller?.ltc_address && String(seller.ltc_address).trim()) {
+        wallets.ltc = String(seller.ltc_address).trim();
+      }
+    }
+    return wallets;
   }
 
   listSellers(guildId) {

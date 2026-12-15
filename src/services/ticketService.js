@@ -11,6 +11,7 @@ const {
   CATEGORY_MAP,
   COLORS,
   CURRENCY_MAP,
+  FIXED_ROLES,
   LIMITS,
   METHOD_MAP,
 } = require('../../config/defaults');
@@ -621,10 +622,12 @@ class TicketService {
     // 2. Odetnij widoczność kanału wszystkim pozostałym realizatorom (zostaje tylko zwycięzca, klient i admin)
     await this.hideChannelFromOtherSellers(channel, guildConfig);
 
+    const sellerWallets = this.db.getSellerWallets(guildId, winnerId);
     const claimedPayload = buildTicketClaimedPayload({
       ticket,
       winnerId,
       guild: channel.guild,
+      sellerWallets,
     });
 
     await channel
@@ -879,6 +882,19 @@ class TicketService {
         ...vouchPayload,
         allowedMentions: safeAllowedMentions({ users: [ticket.creatorId, realizatorId] }),
       });
+
+      // Nadaj klientowi stałą rolę Customer po zakończonej wymianie
+      const customerRoleGranted = await this.grantCustomerRole(
+        interaction.guild,
+        guildConfig,
+        ticket.creatorId
+      );
+      if (customerRoleGranted) {
+        this.db.logAudit(ticket.guildId, ticket.id, interaction.user.id, 'CUSTOMER_ROLE_GRANTED', {
+          userId: ticket.creatorId,
+          roleId: guildConfig?.customerRoleId || FIXED_ROLES.CUSTOMER_ROLE_ID,
+        });
+      }
 
       // Odblokuj klientowi pisanie na #legit-check na czas wystawienia opinii (jeśli kanał jest read-only dla @everyone)
       await this.grantLegitCheckWriteAccess(interaction.guild, guildConfig, ticket.creatorId);
@@ -2099,6 +2115,47 @@ class TicketService {
     }
 
     return channel && channel.isTextBased() ? channel : null;
+  }
+
+  /**
+   * Nadaje klientowi stałą rolę Customer po pomyślnie zakończonej wymianie.
+   */
+  async grantCustomerRole(guild, guildConfig, userId) {
+    const roleId = guildConfig?.customerRoleId || FIXED_ROLES.CUSTOMER_ROLE_ID;
+    if (!guild || !roleId || !userId) return false;
+
+    const role = guild.roles?.cache?.get?.(roleId);
+    if (!role || role.id === guild.id || role.managed) return false;
+
+    const botMember =
+      guild.members?.me ||
+      (typeof guild.members?.fetchMe === 'function'
+        ? await guild.members.fetchMe().catch(() => null)
+        : null);
+    if (botMember?.permissions && !botMember.permissions.has(PermissionFlagsBits.ManageRoles)) {
+      return false;
+    }
+    if (botMember?.roles?.highest && role.position >= botMember.roles.highest.position) {
+      return false;
+    }
+
+    const member =
+      guild.members?.cache?.get?.(userId) ||
+      (typeof guild.members?.fetch === 'function'
+        ? await guild.members.fetch(userId).catch(() => null)
+        : null);
+    if (!member?.roles?.add || member.roles.cache?.has?.(roleId)) return false;
+
+    try {
+      await member.roles.add(roleId, 'Zakończona wymiana — automatyczna rola Customer');
+      return true;
+    } catch (err) {
+      this.logger?.warn?.(
+        `Nie udało się nadać roli Customer (${roleId}) użytkownikowi ${userId}:`,
+        err.message
+      );
+      return false;
+    }
   }
 
   /**

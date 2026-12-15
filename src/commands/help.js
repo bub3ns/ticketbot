@@ -164,18 +164,35 @@ const HELP_DOCS = Object.freeze({
   seller: {
     name: 'seller',
     role: 'Realizator / Administrator',
-    short: 'Profile realizatorów, ich adresy LTC, lista, usuwanie realizatorów oraz statystyki wymian.',
+    short: 'Profile realizatorów, portfele krypto i dane płatności (BTC, LTC, ETH, SOL, BLIK...), lista oraz statystyki.',
     subcommands: [
       {
         usage: '/seller info [uzytkownik]',
-        desc: 'Wyświetla profil realizatora: adres LTC, aktywny limit PLN, liczbę zakończonych wymian oraz łączny obrót.',
+        desc: 'Wyświetla profil realizatora: zapisane portfele/dane płatności, aktywny limit PLN, liczbę zakończonych wymian oraz obrót.',
         params: [
           '`uzytkownik` *(opcjonalny, Użytkownik)* — kogo sprawdzić (domyślnie Ty).',
         ],
       },
       {
+        usage: '/seller portfel-ustaw <metoda> <dane> [uzytkownik]',
+        desc: 'Zapisuje lub aktualizuje adres portfela krypto (BTC, LTC, ETH, SOL, Crypto) albo dane wpłaty (BLIK, PayPal, Skrill, Revolut, ZEN, myPSC) wyświetlane automatycznie po przejęciu ticketa.',
+        params: [
+          '`metoda` *(wymagany, wybór)* — np. `Bitcoin (BTC)`, `Litecoin (LTC)`, `Ethereum (ETH)`, `Solana (SOL)`, `BLIK`, `PayPal`...',
+          '`dane` *(wymagany, Tekst)* — adres portfela lub dane do wpłaty.',
+          '`uzytkownik` *(opcjonalny, tylko Admin)* — realizator, któremu chcesz ustawić dane.',
+        ],
+      },
+      {
+        usage: '/seller portfel-usun <metoda> [uzytkownik]',
+        desc: 'Usuwa zapisany portfel lub dane płatności dla wybranej metody.',
+        params: [
+          '`metoda` *(wymagany, wybór)* — metoda do usunięcia.',
+          '`uzytkownik` *(opcjonalny, tylko Admin)* — realizator, któremu chcesz usunąć dane.',
+        ],
+      },
+      {
         usage: '/seller list',
-        desc: 'Wyświetla listę wszystkich zarejestrowanych realizatorów wraz z ich limitami i adresami LTC.',
+        desc: 'Wyświetla listę wszystkich zarejestrowanych realizatorów wraz z ich limitami i zapisanymi metodami.',
         params: ['*Brak parametrów.*'],
       },
       {
@@ -187,17 +204,17 @@ const HELP_DOCS = Object.freeze({
       },
       {
         usage: '/seller remove <uzytkownik>',
-        desc: '*(Wyłącznie Administrator)* Usuwa realizatora z bazy i odbiera mu role `Realizator` oraz wszystkie role limitowe.',
+        desc: '*(Wyłącznie Administrator)* Usuwa realizatora z bazy (wraz z portfelami) i odbiera mu role `Realizator` oraz role limitowe.',
         params: [
           '`uzytkownik` *(wymagany, Użytkownik)* — realizator do usunięcia.',
         ],
       },
     ],
     examples: [
-      '`/seller info` — Twój profil realizatora',
-      '`/seller list` — lista wszystkich realizatorów i adresów LTC',
+      '`/seller portfel-ustaw metoda:Bitcoin (BTC) dane:bc1q...` — zapisuje Twój portfel BTC',
+      '`/seller portfel-ustaw metoda:BLIK (Przelew na telefon) dane:+48 500 123 456`',
+      '`/seller info` — Twój profil i zapisane portfele',
       '`/seller stats` — statystyki serwera i TOP realizatorów',
-      '`/seller remove uzytkownik:@Jan` — usunięcie realizatora i odebranie ról',
     ],
   },
 

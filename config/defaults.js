@@ -11,6 +11,11 @@ const BRAND = Object.freeze({
   PRESENCE_TEXT: 'Ticket Bot • Exchange & Tickety',
 });
 
+const FIXED_ROLES = Object.freeze({
+  SELLER_ROLE_ID: '1581373881451806931',
+  CUSTOMER_ROLE_ID: '1581759883488002138',
+});
+
 const COLORS = Object.freeze({
   BRAND_PURPLE: 0x9b59ff,
   PANEL_DARK: 0x2b2d31,
@@ -19,6 +24,7 @@ const COLORS = Object.freeze({
   RAFFLE_DARK: 0x2b2d31,
   SUCCESS_GREEN: 0x57f287,
   INFO_BLUE: 0x9b59ff,
+  SNOW_BLUE: 0xa5d8ff,
   WARN_YELLOW: 0xfee75c,
 });
 
@@ -268,18 +274,42 @@ const TICKET_CATEGORIES = Object.freeze([
 const FROM_METHODS = Object.freeze(EXCHANGE_METHODS.filter((m) => m.canSend));
 const TO_METHODS = Object.freeze(EXCHANGE_METHODS.filter((m) => m.canReceive));
 
+/**
+ * Metody, dla których realizator może zapisać swój adres portfela krypto lub dane do wpłaty.
+ * - kind: 'wallet'  -> wymagany adres portfela kryptowalutowego
+ * - kind: 'payment' -> dane do przelewu / konta (BLIK tel., PayPal, Revolut, itp.)
+ */
+const SELLER_PAYMENT_METHODS = Object.freeze([
+  Object.freeze({ id: 'btc', label: 'Bitcoin (BTC)', shortLabel: 'BTC', kind: 'wallet', placeholder: 'bc1q... / 1... / 3...' }),
+  Object.freeze({ id: 'ltc', label: 'Litecoin (LTC)', shortLabel: 'LTC', kind: 'wallet', placeholder: 'ltc1q... / L... / M...' }),
+  Object.freeze({ id: 'eth', label: 'Ethereum (ETH)', shortLabel: 'ETH', kind: 'wallet', placeholder: '0x...' }),
+  Object.freeze({ id: 'sol', label: 'Solana (SOL)', shortLabel: 'SOL', kind: 'wallet', placeholder: 'Adres Solana (Base58)' }),
+  Object.freeze({ id: 'crypto', label: 'Crypto (USDT / inne)', shortLabel: 'CRYPTO', kind: 'wallet', placeholder: 'np. USDT TRC20: T... / ERC20: 0x...' }),
+  Object.freeze({ id: 'blik', label: 'BLIK (Przelew na telefon)', shortLabel: 'BLIK', kind: 'payment', placeholder: 'np. +48 500 123 456' }),
+  Object.freeze({ id: 'paypal', label: 'PayPal', shortLabel: 'PAYPAL', kind: 'payment', placeholder: 'np. email@example.com lub paypal.me/nick' }),
+  Object.freeze({ id: 'skrill', label: 'Skrill', shortLabel: 'SKRILL', kind: 'payment', placeholder: 'np. email@example.com' }),
+  Object.freeze({ id: 'revolut', label: 'Revolut', shortLabel: 'REVOLUT', kind: 'payment', placeholder: 'np. @revtag lub revolut.me/nick' }),
+  Object.freeze({ id: 'zen', label: 'ZEN', shortLabel: 'ZEN', kind: 'payment', placeholder: 'np. @zentag lub numer konta' }),
+  Object.freeze({ id: 'mypsc', label: 'myPaysafeCard', shortLabel: 'MYPSC', kind: 'payment', placeholder: 'np. email / login myPSC' }),
+]);
+
+const SELLER_PAYMENT_METHOD_MAP = new Map(SELLER_PAYMENT_METHODS.map((m) => [m.id, m]));
+
 const CATEGORY_MAP = new Map(TICKET_CATEGORIES.map((c) => [c.id, c]));
 const METHOD_MAP = new Map(EXCHANGE_METHODS.map((m) => [m.id, m]));
 const CURRENCY_MAP = new Map(CURRENCIES.map((c) => [c.code, c]));
 
 module.exports = {
   BRAND,
+  FIXED_ROLES,
   COLORS,
   LIMITS,
   CURRENCIES,
   EXCHANGE_METHODS,
   FROM_METHODS,
   TO_METHODS,
+  SELLER_PAYMENT_METHODS,
+  SELLER_PAYMENT_METHOD_MAP,
   FEE_MATRIX,
   TICKET_CATEGORIES,
   CATEGORY_MAP,

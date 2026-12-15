@@ -214,10 +214,124 @@ function isValidSnowflake(id) {
 const LTC_BECH32_RE = /^ltc1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{25,87}$/i;
 const LTC_BASE58_RE = /^[LM3][a-km-zA-HJ-NP-Z1-9]{25,33}$/;
 
+// Walidacja adresu Bitcoin mainnet:
+// - Bech32 / Bech32m (SegWit / Taproot): bc1...
+// - Legacy P2PKH (1...) lub P2SH (3...)
+const BTC_BECH32_RE = /^bc1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{25,87}$/i;
+const BTC_BASE58_RE = /^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/;
+
+// Walidacja adresu Ethereum (0x + 40 znaków hex)
+const ETH_ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
+
+// Walidacja adresu Solana (32-44 znaki Base58)
+const SOL_ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+
 function isValidLitecoinAddress(rawAddress) {
   if (typeof rawAddress !== 'string') return false;
   const trimmed = rawAddress.trim();
   return LTC_BECH32_RE.test(trimmed) || LTC_BASE58_RE.test(trimmed);
+}
+
+function isValidBitcoinAddress(rawAddress) {
+  if (typeof rawAddress !== 'string') return false;
+  const trimmed = rawAddress.trim();
+  return BTC_BECH32_RE.test(trimmed) || BTC_BASE58_RE.test(trimmed);
+}
+
+function isValidEthereumAddress(rawAddress) {
+  if (typeof rawAddress !== 'string') return false;
+  const trimmed = rawAddress.trim();
+  return ETH_ADDRESS_RE.test(trimmed);
+}
+
+function isValidSolanaAddress(rawAddress) {
+  if (typeof rawAddress !== 'string') return false;
+  const trimmed = rawAddress.trim();
+  return SOL_ADDRESS_RE.test(trimmed);
+}
+
+/**
+ * Waliduje adres portfela krypto lub dane płatności realizatora dla wybranej metody.
+ */
+function validateSellerPaymentValue(methodId, rawValue) {
+  const clean = stripControlChars(String(rawValue ?? ''))
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/`/g, '\'')
+    .trim();
+
+  if (!clean) {
+    return { ok: false, error: 'Podaj adres portfela lub dane płatności.' };
+  }
+  if (clean.length > 160) {
+    return { ok: false, error: 'Wartość może mieć maksymalnie 160 znaków.' };
+  }
+  if (/@(everyone|here)/i.test(clean) || /<@&\d+>/.test(clean)) {
+    return { ok: false, error: 'Dane płatności nie mogą zawierać wzmianek ról ani @everyone/@here.' };
+  }
+
+  switch (methodId) {
+    case 'ltc':
+      if (!isValidLitecoinAddress(clean)) {
+        return {
+          ok: false,
+          error: 'Nieprawidłowy adres **Litecoin (LTC)**. Podaj poprawny adres mainnet (`ltc1...`, `L...`, `M...` lub `3...`).',
+        };
+      }
+      return { ok: true, value: clean };
+
+    case 'btc':
+      if (!isValidBitcoinAddress(clean)) {
+        return {
+          ok: false,
+          error: 'Nieprawidłowy adres **Bitcoin (BTC)**. Podaj poprawny adres mainnet (`bc1...`, `1...` lub `3...`).',
+        };
+      }
+      return { ok: true, value: clean };
+
+    case 'eth':
+      if (!isValidEthereumAddress(clean)) {
+        return {
+          ok: false,
+          error: 'Nieprawidłowy adres **Ethereum (ETH)**. Podaj poprawny adres zaczynający się od `0x` (42 znaki).',
+        };
+      }
+      return { ok: true, value: clean };
+
+    case 'sol':
+      if (!isValidSolanaAddress(clean)) {
+        return {
+          ok: false,
+          error: 'Nieprawidłowy adres **Solana (SOL)**. Podaj poprawny adres Base58 (32–44 znaki).',
+        };
+      }
+      return { ok: true, value: clean };
+
+    case 'crypto':
+      if (clean.length < 8) {
+        return {
+          ok: false,
+          error: 'Dane dla **Crypto** są zbyt krótkie (podaj sieć i adres portfela, min. 8 znaków).',
+        };
+      }
+      return { ok: true, value: clean };
+
+    case 'blik':
+    case 'paypal':
+    case 'skrill':
+    case 'revolut':
+    case 'zen':
+    case 'mypsc':
+      if (clean.length < 3 || clean.length > 120) {
+        return {
+          ok: false,
+          error: 'Dane płatności muszą mieć od 3 do 120 znaków.',
+        };
+      }
+      return { ok: true, value: clean };
+
+    default:
+      return { ok: false, error: 'Nieobsługiwana metoda płatności.' };
+  }
 }
 
 /**
@@ -262,6 +376,10 @@ module.exports = {
   escapeHtml,
   isValidSnowflake,
   isValidLitecoinAddress,
+  isValidBitcoinAddress,
+  isValidEthereumAddress,
+  isValidSolanaAddress,
+  validateSellerPaymentValue,
   sanitizeWebhookUsername,
   safeAllowedMentions,
 };
